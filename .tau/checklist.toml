@@ -1,0 +1,18 @@
+# Pre-merge checks, run by tau after rebasing a task branch onto its merge
+# target (cwd = the post-rebase worktree). Run in order, cheapest first; a
+# non-zero exit fails the merge. Same recipes as CI (.github/workflows/ci.yml).
+
+[[check]]
+name = "lint"
+command = "just lint"
+timeout_secs = 900
+
+[[check]]
+name = "build"
+command = "just build"
+timeout_secs = 900
+
+[[check]]
+name = "test"
+command = "just test"
+timeout_secs = 900
