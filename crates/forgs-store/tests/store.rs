@@ -1225,7 +1225,10 @@ async fn tombstones_record_their_actor_and_can_be_released_by_an_operator() {
     assert!(s.release_tombstone(None, "Alice").await.unwrap());
     assert!(!s.release_tombstone(None, "alice").await.unwrap());
     s.create_local_user("alice", None, NOW + 30).await.unwrap();
-    assert!(s.tombstones_released_by(alice).await.unwrap().is_empty());
+    assert_eq!(
+        s.tombstones_released_by(alice).await.unwrap(),
+        Vec::<forgs_store::Tombstone>::new()
+    );
 }
 
 #[tokio::test]
@@ -1585,11 +1588,10 @@ async fn api_keys_and_members_page() {
             .len(),
         1
     );
-    assert!(scope
-        .api_keys_by_prefix("ffffffff", 2)
-        .await
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        scope.api_keys_by_prefix("ffffffff", 2).await.unwrap(),
+        Vec::<forgs_store::ApiKeyRow>::new()
+    );
     assert!(matches!(
         scope.api_keys_by_prefix("abc", 2).await,
         Err(StoreError::BadPrefix)
@@ -2337,7 +2339,10 @@ async fn deleting_a_user_cascades_their_rows() {
     assert_eq!(s.scoped(b).list_members().await.unwrap().len(), 1);
     // Their keys are deleted, not orphaned with a NULL creator (which would
     // make them indistinguishable from shell-minted keys, and live).
-    assert!(s.scoped(b).list_api_keys().await.unwrap().is_empty());
+    assert_eq!(
+        s.scoped(b).list_api_keys().await.unwrap(),
+        Vec::<forgs_store::ApiKeyRow>::new()
+    );
 
     let g = s.scoped(b).list_grants().await.unwrap();
     assert_eq!((g[0].id, g[0].created_by), (gid, None));
@@ -3147,7 +3152,10 @@ async fn deleting_or_disabling_a_sole_admin_is_refused_or_reported() {
         .await
         .unwrap();
     // Alice is sole admin of nothing but her personal node: deletable.
-    assert!(s.sole_admin_of(alice).await.unwrap().is_empty());
+    assert_eq!(
+        s.sole_admin_of(alice).await.unwrap(),
+        Vec::<NsNodeId>::new()
+    );
     // Alice becomes sole admin of t (bob demoted).
     let high = s.roles().highest();
     let (ka, kb) = (SubjectKey::user(alice), SubjectKey::user(bob));
@@ -3172,7 +3180,10 @@ async fn deleting_or_disabling_a_sole_admin_is_refused_or_reported() {
         vec![t]
     );
     // A disabled user is not counted, so it is no longer "sole admin of t".
-    assert!(s.sole_admin_of(alice).await.unwrap().is_empty());
+    assert_eq!(
+        s.sole_admin_of(alice).await.unwrap(),
+        Vec::<NsNodeId>::new()
+    );
     s.set_user_state(alice, UserState::Active).await.unwrap();
     // With a second active admin, deleting works.
     s.scoped(t)
@@ -3262,7 +3273,10 @@ async fn ssh_keys_are_added_listed_and_deleted_per_user() {
     assert_eq!(keys[0].public_key, ssh_key(1).to_openssh());
     assert_eq!(keys[0].key_type, forgs::SshKeyType::Ed25519);
     assert_eq!(keys[1].expires, Some(NOW + 100));
-    assert!(s.ssh_keys_for_user(bob).await.unwrap().is_empty());
+    assert_eq!(
+        s.ssh_keys_for_user(bob).await.unwrap(),
+        Vec::<forgs_store::SshKey>::new()
+    );
 
     // A key maps to exactly one user: taken for bob, and for alice again.
     for u in [alice, bob] {

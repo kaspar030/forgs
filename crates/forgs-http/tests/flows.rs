@@ -4108,7 +4108,7 @@ async fn approval_signup_waits_and_login_shows_the_pending_page() {
     let (r, jar) = h.signup_pending("a", "1", "a@x.example", "alice").await;
     r.expect(StatusCode::OK);
     assert!(r.text().contains("waiting for approval"));
-    assert!(H::session(&jar).is_empty());
+    assert_eq!(H::session(&jar), "");
     assert!(!jar.0.contains_key("__Host-frg_signup"));
     assert!(h.audit.has("user.signup.pending"));
     assert_eq!(*hook.pending.lock().unwrap(), vec!["alice".to_owned()]);
@@ -4130,7 +4130,7 @@ async fn approval_signup_waits_and_login_shows_the_pending_page() {
     let cb = h.browser_login(&mut j, "stub", "again").await;
     cb.expect(StatusCode::OK);
     assert!(cb.text().contains("waiting for approval"));
-    assert!(H::session(&j).is_empty());
+    assert_eq!(H::session(&j), "");
     assert!(h.audit.has("auth.login.pending"));
 
     // The name is reserved meanwhile.
@@ -4231,7 +4231,7 @@ async fn closed_signup_is_refused_at_callback_and_submit() {
         .browser_login(&mut j, "stub", "d")
         .await
         .expect(StatusCode::FOUND);
-    assert!(!H::session(&j).is_empty());
+    assert_ne!(H::session(&j), "");
 }
 
 #[tokio::test]
@@ -4320,7 +4320,7 @@ async fn pending_users_are_refused_on_every_credential_path() {
     h.browser_login(&mut j, "stub", "again")
         .await
         .expect(StatusCode::OK);
-    assert!(H::session(&j).is_empty());
+    assert_eq!(H::session(&j), "");
     // Not addable as a member: like an unknown user.
     let r = h
         .post_json(

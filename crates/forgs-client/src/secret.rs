@@ -94,6 +94,6 @@ mod tests {
         // What `Drop` runs; observable without reading freed memory.
         let mut s = Secret::new("hunter2");
         s.0.zeroize();
-        assert!(s.expose().is_empty());
+        assert_eq!(s.expose(), "");
     }
 }
