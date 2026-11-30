@@ -13,7 +13,8 @@ use forgs::api::{
     ApiKeyCreated, ApiKeyList, ApiKeyRequest, ApiKeyRevoked, DevicePollRequest, DevicePollResponse,
     DeviceStartRequest, DeviceStartResponse, LogoutRequest, MemberList, MembersRequest,
     PendingUserList, RenameRequest, SignupDecisionRequest, SshKeyAddRequest, SshKeyDeleteRequest,
-    SshKeyInfo, SshKeyList, TokenRequest, TokenResponse,
+    SshKeyInfo, SshKeyList, TeamInfo, TeamList, TeamMemberList, TeamsRequest, TokenRequest,
+    TokenResponse,
 };
 
 use crate::error::ClientError;
@@ -753,7 +754,8 @@ impl ForgsClient {
             session_token,
             &MembersRequest::Set {
                 namespace: namespace.to_owned(),
-                username: username.to_owned(),
+                username: Some(username.to_owned()),
+                subject: None,
                 role: role.to_owned(),
             },
         )
@@ -775,6 +777,209 @@ impl ForgsClient {
             session_token,
             &MembersRequest::Remove {
                 namespace: namespace.to_owned(),
+                username: Some(username.to_owned()),
+                subject: None,
+            },
+        )
+        .await
+    }
+
+    /// Add a subject (`team:<name>`, `user:<id>`, `<org>/team:<id>`) to a
+    /// namespace or change its role (`POST /auth/members`, `set`).
+    ///
+    /// # Errors
+    ///
+    /// As [`ForgsClient::set_member`]; a team outside the namespace's org is
+    /// `400`, an unknown team `404`.
+    pub async fn set_member_subject(
+        &self,
+        session_token: &str,
+        namespace: &str,
+        subject: &str,
+        role: &str,
+    ) -> Result<(), ClientError> {
+        self.members(
+            session_token,
+            &MembersRequest::Set {
+                namespace: namespace.to_owned(),
+                username: None,
+                subject: Some(subject.to_owned()),
+                role: role.to_owned(),
+            },
+        )
+        .await
+    }
+
+    /// Remove a subject's direct membership (`POST /auth/members`,
+    /// `remove`).
+    ///
+    /// # Errors
+    ///
+    /// As [`ForgsClient::set_member_subject`].
+    pub async fn remove_member_subject(
+        &self,
+        session_token: &str,
+        namespace: &str,
+        subject: &str,
+    ) -> Result<(), ClientError> {
+        self.members(
+            session_token,
+            &MembersRequest::Remove {
+                namespace: namespace.to_owned(),
+                username: None,
+                subject: Some(subject.to_owned()),
+            },
+        )
+        .await
+    }
+
+    /// An org's teams (`POST /auth/teams`, `list`). Needs a role on the org.
+    ///
+    /// # Errors
+    ///
+    /// As [`ForgsClient::exchange`].
+    pub async fn list_teams(
+        &self,
+        session_token: &str,
+        org: &str,
+    ) -> Result<TeamList, ClientError> {
+        self.teams_json(
+            session_token,
+            &TeamsRequest::List {
+                org: org.to_owned(),
+            },
+        )
+        .await
+    }
+
+    /// A team's members (`POST /auth/teams`, `members`).
+    ///
+    /// # Errors
+    ///
+    /// As [`ForgsClient::exchange`]: an unknown team is `404`.
+    pub async fn list_team_members(
+        &self,
+        session_token: &str,
+        org: &str,
+        team: &str,
+    ) -> Result<TeamMemberList, ClientError> {
+        self.teams_json(
+            session_token,
+            &TeamsRequest::Members {
+                org: org.to_owned(),
+                team: team.to_owned(),
+            },
+        )
+        .await
+    }
+
+    /// Create a team in an org (`POST /auth/teams`, `create`). Org admins
+    /// only.
+    ///
+    /// # Errors
+    ///
+    /// As [`ForgsClient::exchange`]: a taken name is `409 conflict`, a node
+    /// that is not an org `400`.
+    pub async fn create_team(
+        &self,
+        session_token: &str,
+        org: &str,
+        name: &str,
+    ) -> Result<TeamInfo, ClientError> {
+        self.teams_json(
+            session_token,
+            &TeamsRequest::Create {
+                org: org.to_owned(),
+                name: name.to_owned(),
+            },
+        )
+        .await
+    }
+
+    /// Rename a team (`POST /auth/teams`, `rename`). Org admins only.
+    ///
+    /// # Errors
+    ///
+    /// As [`ForgsClient::create_team`].
+    pub async fn rename_team(
+        &self,
+        session_token: &str,
+        org: &str,
+        team: &str,
+        new_name: &str,
+    ) -> Result<TeamInfo, ClientError> {
+        self.teams_json(
+            session_token,
+            &TeamsRequest::Rename {
+                org: org.to_owned(),
+                team: team.to_owned(),
+                new_name: new_name.to_owned(),
+            },
+        )
+        .await
+    }
+
+    /// Delete a team and its memberships (`POST /auth/teams`, `delete`).
+    ///
+    /// # Errors
+    ///
+    /// As [`ForgsClient::exchange`].
+    pub async fn delete_team(
+        &self,
+        session_token: &str,
+        org: &str,
+        team: &str,
+    ) -> Result<(), ClientError> {
+        self.teams(
+            session_token,
+            &TeamsRequest::Delete {
+                org: org.to_owned(),
+                team: team.to_owned(),
+            },
+        )
+        .await
+    }
+
+    /// Add a user to a team (`POST /auth/teams`, `add_member`).
+    ///
+    /// # Errors
+    ///
+    /// As [`ForgsClient::exchange`].
+    pub async fn add_team_member(
+        &self,
+        session_token: &str,
+        org: &str,
+        team: &str,
+        username: &str,
+    ) -> Result<(), ClientError> {
+        self.teams(
+            session_token,
+            &TeamsRequest::AddMember {
+                org: org.to_owned(),
+                team: team.to_owned(),
+                username: username.to_owned(),
+            },
+        )
+        .await
+    }
+
+    /// Remove a user from a team (`POST /auth/teams`, `remove_member`).
+    ///
+    /// # Errors
+    ///
+    /// As [`ForgsClient::exchange`].
+    pub async fn remove_team_member(
+        &self,
+        session_token: &str,
+        org: &str,
+        team: &str,
+        username: &str,
+    ) -> Result<(), ClientError> {
+        self.teams(
+            session_token,
+            &TeamsRequest::RemoveMember {
+                org: org.to_owned(),
+                team: team.to_owned(),
                 username: username.to_owned(),
             },
         )
@@ -958,6 +1163,21 @@ impl ForgsClient {
         self.post("/auth/members", Some(&Secret::from(session_token)), request)
             .await
             .map(drop)
+    }
+
+    async fn teams(&self, session_token: &str, request: &TeamsRequest) -> Result<(), ClientError> {
+        self.post("/auth/teams", Some(&Secret::from(session_token)), request)
+            .await
+            .map(drop)
+    }
+
+    async fn teams_json<R: DeserializeOwned>(
+        &self,
+        session_token: &str,
+        request: &TeamsRequest,
+    ) -> Result<R, ClientError> {
+        self.post_json("/auth/teams", Some(&Secret::from(session_token)), request)
+            .await
     }
 
     async fn keys<R: DeserializeOwned>(

@@ -192,9 +192,23 @@ forgs_membership { ns_node_id, subject (SubjectKey), user_id NULL, role }
   `ariel-os/*`, and a direct collaborator entry on `ariel-os/foo` can raise it
   for one project but never lower it. (Deny entries are deliberately absent;
   they make "who can see this" unanswerable.)
-- **Teams** are not implemented. `membership.subject` is a rendered
-  `SubjectKey` rather than a user id, so team subjects can be added without
-  changing the existing rows.
+- **Teams** are org-scoped groups of users. A team belongs to one org (a
+  root node of a user-named kind; app-created roots such as tau's `server`
+  node and personal nodes cannot own one) and holds memberships through its
+  subject key `<org id>/team:<team id>`. Its members inherit every role it
+  holds: a user's role on a node is the max over the chain of their direct
+  rows and their teams' rows (`Store::role_sources` says which). The fence:
+  a team can only be a member of its own org node or a node below it, so a
+  team never reaches another org or the server node. Roles held through a
+  team never satisfy the last-admin guard, which counts direct, active user
+  admins only. Only org admins create, rename and delete teams and change
+  their members; removing a user from a team or deleting it purges the
+  workload tokens of keys that died with it.
+- **Member managers**: the lowest role that may change a namespace's members
+  is configurable (`AuthContextBuilder::member_manager_role`, default the
+  highest). Below the highest role there is no escalation: a manager grants
+  at most their own role and cannot change or remove a member whose direct
+  role is above their own.
 - **Visibility** per node: `public | internal | private`, inherited unless
   overridden more restrictively (a less restrictive override is ignored).
   fleet sets everything private; forgefront largely ignores it.
@@ -547,5 +561,5 @@ a table rebuild), so a raw secret or upper-case hex cannot be stored.
    chosen locally.
 4. Renames are allowed; released names are blocked forever (unless a
    cool-down is configured), and root-name releases are rate-limited.
-5. Teams are not implemented.
+5. Teams are org-scoped and cannot reach outside their org's subtree.
 6. One workspace in this repo; apps consume it via a path/git dependency.

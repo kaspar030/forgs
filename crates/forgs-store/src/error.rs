@@ -89,6 +89,18 @@ pub enum StoreError {
     /// node (re-checked inside the write's transaction).
     #[error("the actor is not an admin of this namespace")]
     NotAdmin,
+    /// The actor ranks below the ladder's highest role and the change would
+    /// grant a role above its own, or touch a member whose direct role here
+    /// is above its own (see [`crate::NsScope::set_member_guarded`]).
+    #[error("the actor cannot grant or change a role above its own")]
+    Escalation,
+    /// A team subject can hold memberships only on its own org node and
+    /// that org's descendants.
+    #[error("a team can only be a member inside its own org")]
+    OutsideTeamOrg,
+    /// Teams belong to orgs: root nodes of a user-named kind.
+    #[error("teams can only be created on an org")]
+    NotAnOrg,
     /// A personal node's own user cannot be removed from it or demoted there.
     #[error("a personal namespace's owner keeps the highest role there")]
     PersonalOwner,
@@ -181,6 +193,7 @@ impl From<sqlx::Error> for StoreError {
                     || msg.contains("forgs_ns_node_root_name")
                     || msg.contains("forgs_ns_node_child_name")
                     || msg.contains("forgs_ns_tombstone.")
+                    || msg.contains("forgs_team_org_name")
                 {
                     StoreError::NameTaken
                 } else {

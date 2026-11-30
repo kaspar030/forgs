@@ -3218,9 +3218,15 @@ async fn create_and_delete_namespace() {
     let e = delete_namespace(&h.ctx, bob, "team").await.unwrap_err();
     assert_eq!(e, ApiError::Forbidden);
     // A plain member is refused too, and that refusal is audited.
-    forgs_http::members::set(&h.ctx, alice, "team", "bob", "member")
-        .await
-        .unwrap();
+    forgs_http::members::set(
+        &h.ctx,
+        alice,
+        "team",
+        forgs_http::members::MemberTarget::Username("bob"),
+        "member",
+    )
+    .await
+    .unwrap();
     let e = delete_namespace(&h.ctx, bob, "team").await.unwrap_err();
     assert_eq!(e, ApiError::Forbidden);
     assert!(h.audit.has("namespace.delete.denied"));
@@ -4519,4 +4525,241 @@ async fn the_review_page_lists_and_decides_with_csrf() {
             .state,
         forgs_store::UserState::Active
     );
+}
+
+#[tokio::test]
+async fn teams_are_org_admin_managed_and_grant_their_members() {
+    let h = harness().await;
+    let alice = H::session(&h.signup("a", "1", "a@x.example", "alice").await);
+    let bob = H::session(&h.signup("b", "2", "b@x.example", "bob").await);
+    let _carol = H::session(&h.signup("c", "3", "c@x.example", "carol").await);
+    let alice_id = h
+        .ctx
+        .store()
+        .user_by_username("alice")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    forgs_http::members::create_namespace(&h.ctx, alice_id, None, "org", "acme", None)
+        .await
+        .unwrap();
+    let teams = |tok: &str, body: Value| {
+        let h = &h;
+        let tok = tok.to_owned();
+        async move {
+            h.post_json("/auth/teams", Some(&tok), None, &[], &body)
+                .await
+        }
+    };
+    let mem_req = |tok: &str, body: Value| {
+        let h = &h;
+        let tok = tok.to_owned();
+        async move {
+            h.post_json("/auth/members", Some(&tok), None, &[], &body)
+                .await
+        }
+    };
+    // A non-member may not create, nor list.
+    teams(
+        &bob,
+        json!({"action": "create", "org": "acme", "name": "core"}),
+    )
+    .await
+    .expect(StatusCode::FORBIDDEN);
+    assert!(h.audit.has("team.create.denied"));
+    teams(&bob, json!({"action": "list", "org": "acme"}))
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    let r = teams(
+        &alice,
+        json!({"action": "create", "org": "acme", "name": "Core"}),
+    )
+    .await;
+    r.expect(StatusCode::CREATED);
+    let subject = r.json()["subject"].as_str().unwrap().to_owned();
+    teams(
+        &alice,
+        json!({"action": "create", "org": "acme", "name": "core"}),
+    )
+    .await
+    .expect(StatusCode::CONFLICT);
+    teams(
+        &alice,
+        json!({"action": "add_member", "org": "acme", "team": "core", "username": "bob"}),
+    )
+    .await
+    .expect(StatusCode::NO_CONTENT);
+    teams(
+        &alice,
+        json!({"action": "add_member", "org": "acme", "team": "core", "username": "zed"}),
+    )
+    .await
+    .expect(StatusCode::NOT_FOUND);
+    // Bob is in the team but the team holds nothing yet.
+    teams(&bob, json!({"action": "list", "org": "acme"}))
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    // Grant the team a role through /auth/members by name.
+    mem_req(
+        &alice,
+        json!({"action": "set", "namespace": "acme", "subject": "team:core", "role": "member"}),
+    )
+    .await
+    .expect(StatusCode::NO_CONTENT);
+    let l = teams(&bob, json!({"action": "list", "org": "acme"})).await;
+    l.expect(StatusCode::OK);
+    assert_eq!(l.json()["teams"][0]["member_count"], 1);
+    let mem = teams(
+        &bob,
+        json!({"action": "members", "org": "acme", "team": "core"}),
+    )
+    .await;
+    mem.expect(StatusCode::OK);
+    assert_eq!(mem.json()["members"][0]["username"], "bob");
+    let list = mem_req(&bob, json!({"action": "list", "namespace": "acme"})).await;
+    list.expect(StatusCode::OK);
+    let rows = list.json()["members"].as_array().unwrap().clone();
+    let row = rows
+        .iter()
+        .find(|r| r["subject"] == subject.as_str())
+        .unwrap();
+    assert_eq!(row["team_name"], "Core");
+    // Only org admins manage teams, even for team members.
+    teams(
+        &bob,
+        json!({"action": "rename", "org": "acme", "team": "core", "new_name": "x"}),
+    )
+    .await
+    .expect(StatusCode::FORBIDDEN);
+    // A team cannot be granted outside its org (alice's personal org).
+    mem_req(
+        &alice,
+        json!({"action": "set", "namespace": "alice", "subject": subject, "role": "member"}),
+    )
+    .await
+    .expect(StatusCode::BAD_REQUEST);
+    mem_req(
+        &alice,
+        json!({"action": "set", "namespace": "alice", "subject": "team:core", "role": "member"}),
+    )
+    .await
+    .expect(StatusCode::NOT_FOUND);
+    // Both or neither of username and subject.
+    mem_req(
+        &alice,
+        json!({"action": "set", "namespace": "acme", "username": "bob",
+               "subject": "team:core", "role": "member"}),
+    )
+    .await
+    .expect(StatusCode::BAD_REQUEST);
+    mem_req(&alice, json!({"action": "remove", "namespace": "acme"}))
+        .await
+        .expect(StatusCode::BAD_REQUEST);
+    // Rename (by id), remove member, delete.
+    let id = l.json()["teams"][0]["id"].as_str().unwrap().to_owned();
+    let r = teams(
+        &alice,
+        json!({"action": "rename", "org": "acme", "team": id, "new_name": "devs"}),
+    )
+    .await;
+    r.expect(StatusCode::OK);
+    assert_eq!(r.json()["name"], "devs");
+    teams(
+        &alice,
+        json!({"action": "remove_member", "org": "acme", "team": "devs", "username": "bob"}),
+    )
+    .await
+    .expect(StatusCode::NO_CONTENT);
+    teams(&bob, json!({"action": "list", "org": "acme"}))
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    teams(
+        &alice,
+        json!({"action": "delete", "org": "acme", "team": "devs"}),
+    )
+    .await
+    .expect(StatusCode::NO_CONTENT);
+    teams(
+        &alice,
+        json!({"action": "delete", "org": "acme", "team": "devs"}),
+    )
+    .await
+    .expect(StatusCode::NOT_FOUND);
+    let list = mem_req(&alice, json!({"action": "list", "namespace": "acme"})).await;
+    assert_eq!(list.json()["members"].as_array().unwrap().len(), 1);
+    for a in [
+        "team.create",
+        "team.rename",
+        "team.delete",
+        "team.member.add",
+        "team.member.remove",
+        "member.set",
+    ] {
+        assert!(h.audit.has(a), "{a}");
+    }
+}
+
+#[tokio::test]
+async fn a_lower_member_manager_role_cannot_escalate() {
+    let member = RoleLadder::new(&["member", "admin"])
+        .unwrap()
+        .parse("member")
+        .unwrap();
+    let h = harness_cfg(true, &format!("{PUBLIC}/"), |b| {
+        b.member_manager_role(member)
+    })
+    .await;
+    assert_eq!(h.ctx.member_manager_role(), member);
+    let alice = H::session(&h.signup("a", "1", "a@x.example", "alice").await);
+    let bob = H::session(&h.signup("b", "2", "b@x.example", "bob").await);
+    let _carol = H::session(&h.signup("c", "3", "c@x.example", "carol").await);
+    let mem_req = |tok: &str, body: Value| {
+        let h = &h;
+        let tok = tok.to_owned();
+        async move {
+            h.post_json("/auth/members", Some(&tok), None, &[], &body)
+                .await
+        }
+    };
+    mem_req(
+        &alice,
+        json!({"action": "set", "namespace": "alice", "username": "bob", "role": "member"}),
+    )
+    .await
+    .expect(StatusCode::NO_CONTENT);
+    // Bob (member) may now add a member...
+    mem_req(
+        &bob,
+        json!({"action": "set", "namespace": "alice", "username": "carol", "role": "member"}),
+    )
+    .await
+    .expect(StatusCode::NO_CONTENT);
+    // ...but not grant admin, nor touch the admin.
+    mem_req(
+        &bob,
+        json!({"action": "set", "namespace": "alice", "username": "carol", "role": "admin"}),
+    )
+    .await
+    .expect(StatusCode::FORBIDDEN);
+    mem_req(
+        &bob,
+        json!({"action": "remove", "namespace": "alice", "username": "alice"}),
+    )
+    .await
+    .expect(StatusCode::FORBIDDEN);
+    mem_req(
+        &bob,
+        json!({"action": "set", "namespace": "alice", "username": "alice", "role": "member"}),
+    )
+    .await
+    .expect(StatusCode::FORBIDDEN);
+    assert!(h.audit.has("member.set.denied"));
+    assert!(h.audit.has("member.remove.denied"));
+    mem_req(
+        &bob,
+        json!({"action": "remove", "namespace": "alice", "username": "carol"}),
+    )
+    .await
+    .expect(StatusCode::NO_CONTENT);
 }

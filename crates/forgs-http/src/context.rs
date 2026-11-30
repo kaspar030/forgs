@@ -282,6 +282,7 @@ const RESERVED_PROVIDER_NAMES: &[&str] = &[
     "members",
     "rename",
     "signups",
+    "teams",
 ];
 
 pub(crate) struct Inner {
@@ -311,6 +312,7 @@ pub(crate) struct Inner {
     pub(crate) max_api_keys_per_namespace: u64,
     pub(crate) max_api_keys_per_user: u64,
     pub(crate) max_ssh_keys_per_user: u64,
+    pub(crate) member_manager_role: forgs::Role,
     pub(crate) client_ip: Arc<dyn ClientIp>,
     /// Poll state per device-secret hash, for `slow_down`.
     pub(crate) poll_log: Mutex<HashMap<String, PollState>>,
@@ -470,6 +472,7 @@ impl AuthContext {
             max_api_keys_per_namespace: 1000,
             max_api_keys_per_user: 100,
             max_ssh_keys_per_user: 100,
+            member_manager_role: None,
             client_ip: Arc::new(NoClientIp),
         }
     }
@@ -564,6 +567,13 @@ impl AuthContext {
     #[must_use]
     pub fn approvals(&self) -> &Arc<dyn PendingApprovalHook> {
         &self.inner.approvals
+    }
+
+    /// The lowest effective role that may manage members (see
+    /// [`AuthContextBuilder::member_manager_role`]).
+    #[must_use]
+    pub fn member_manager_role(&self) -> forgs::Role {
+        self.inner.member_manager_role
     }
 
     /// The signup policy.
@@ -661,6 +671,7 @@ pub struct AuthContextBuilder {
     max_api_keys_per_namespace: u64,
     max_api_keys_per_user: u64,
     max_ssh_keys_per_user: u64,
+    member_manager_role: Option<forgs::Role>,
     client_ip: Arc<dyn ClientIp>,
 }
 
@@ -861,6 +872,18 @@ impl AuthContextBuilder {
         self
     }
 
+    /// The lowest effective role that may manage a namespace's members
+    /// (`POST /auth/members` set/remove). Default: the ladder's highest role,
+    /// so only admins. Below the highest role no escalation is possible: such
+    /// a manager cannot grant a role above their own, nor change or remove a
+    /// member whose direct role is above their own. Teams are always managed
+    /// by the org's admins only.
+    #[must_use]
+    pub fn member_manager_role(mut self, role: forgs::Role) -> Self {
+        self.member_manager_role = Some(role);
+        self
+    }
+
     /// How the device-start route learns the caller's address (default
     /// [`NoClientIp`]: the [`PeerIp`] extension if present, never a header).
     #[must_use]
@@ -929,6 +952,9 @@ impl AuthContextBuilder {
         let csrf_header = self
             .csrf_header
             .unwrap_or_else(|| format!("x-{brand}-csrf"));
+        let member_manager_role = self
+            .member_manager_role
+            .unwrap_or_else(|| self.store.roles().highest());
         let audit = self
             .audit
             .unwrap_or_else(|| Arc::new(StoreAuditSink::new(self.store.clone())));
@@ -960,6 +986,7 @@ impl AuthContextBuilder {
                 max_api_keys_per_namespace: self.max_api_keys_per_namespace,
                 max_api_keys_per_user: self.max_api_keys_per_user,
                 max_ssh_keys_per_user: self.max_ssh_keys_per_user,
+                member_manager_role,
                 client_ip: self.client_ip,
                 poll_log: Mutex::new(HashMap::new()),
                 decide_misses: Mutex::new(HashMap::new()),

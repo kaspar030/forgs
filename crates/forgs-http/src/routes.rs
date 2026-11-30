@@ -21,12 +21,13 @@
 //! | `GET /auth/keys/ssh` | header or cookie | the caller's SSH public keys |
 //! | `POST /auth/keys/ssh`, `/auth/keys/ssh/delete` | header, or cookie + CSRF | add / remove one |
 //! | `POST /auth/members`, `/auth/rename` | **header** | membership, renames |
+//! | `POST /auth/teams` | **header** | an org's teams and their members |
 //! | `GET /auth/signups` | header or cookie | pending signups (JSON, approvers only) |
 //! | `POST /auth/signups/approve`, `/reject` | header, or cookie + CSRF | decide one |
 //! | `GET`/`POST /auth/signups/review` | cookie + CSRF | the browser review page |
 //!
 //! The JSON surface the CLI uses (`/auth/token`, `/auth/keys`,
-//! `/auth/logout`, `/auth/members`, `/auth/rename`) refuses a cookie-only
+//! `/auth/logout`, `/auth/members`, `/auth/teams`, `/auth/rename`) refuses a cookie-only
 //! request; only the explicitly marked browser routes read the session
 //! cookie. No route emits CORS headers.
 
@@ -41,7 +42,7 @@ use axum::{Json, Router};
 use forgs::api::{
     ApiKeyRequest, DevicePollRequest, DeviceStartRequest, LogoutRequest, MembersRequest,
     RenameRequest, SessionInfo, SignupDecisionRequest, SignupPendingResponse, SignupRequest,
-    SshKeyAddRequest, SshKeyDeleteRequest, TokenRequest, UnlinkIdentityRequest,
+    SshKeyAddRequest, SshKeyDeleteRequest, TeamsRequest, TokenRequest, UnlinkIdentityRequest,
 };
 use forgs::TokenKind;
 use serde::de::DeserializeOwned;
@@ -59,7 +60,8 @@ use crate::error::{reject, ApiError};
 use crate::login::{safe_return_to, FlowIntent, LoginOutcome};
 use crate::signup::SignupOutcome;
 use crate::{
-    device, html, identities, keys, login, members, session, signup, signups, ssh_keys, workload,
+    device, html, identities, keys, login, members, session, signup, signups, ssh_keys, teams,
+    workload,
 };
 
 /// The auth routes, to be merged or nested into the app's router. Tell the
@@ -87,6 +89,7 @@ where
         .route("/auth/identities/unlink", post(identities_unlink))
         .route("/auth/identities/link/{provider}", post(link_start))
         .route("/auth/members", post(members_route))
+        .route("/auth/teams", post(teams_route))
         .route("/auth/rename", post(rename))
         .route("/auth/signups", get(signups_list))
         .route("/auth/signups/approve", post(signups_approve))
@@ -912,16 +915,72 @@ async fn members_route(
         MembersRequest::Set {
             namespace,
             username,
+            subject,
             role,
-        } => members::set(&ctx, user, &namespace, &username, &role)
-            .await
-            .map(|()| StatusCode::NO_CONTENT.into_response()),
+        } => match members::MemberTarget::from_request(username.as_deref(), subject.as_deref()) {
+            Ok(t) => members::set(&ctx, user, &namespace, t, &role)
+                .await
+                .map(|()| StatusCode::NO_CONTENT.into_response()),
+            Err(e) => Err(e),
+        },
         MembersRequest::Remove {
             namespace,
             username,
-        } => members::remove(&ctx, user, &namespace, &username)
+            subject,
+        } => match members::MemberTarget::from_request(username.as_deref(), subject.as_deref()) {
+            Ok(t) => members::remove(&ctx, user, &namespace, t)
+                .await
+                .map(|()| StatusCode::NO_CONTENT.into_response()),
+            Err(e) => Err(e),
+        },
+    };
+    res.unwrap_or_else(IntoResponse::into_response)
+}
+
+async fn teams_route(
+    State(ctx): State<AuthContext>,
+    auth: Authenticated<SessionOnly>,
+    JsonBody(req): JsonBody<TeamsRequest>,
+) -> Response {
+    let user = match auth.require_user() {
+        Ok(u) => u,
+        Err(e) => return e.into_response(),
+    };
+    let no_content = |()| StatusCode::NO_CONTENT.into_response();
+    let res = match req {
+        TeamsRequest::List { org } => teams::list(&ctx, user, &org)
             .await
-            .map(|()| StatusCode::NO_CONTENT.into_response()),
+            .map(|v| Json(v).into_response()),
+        TeamsRequest::Members { org, team } => teams::members(&ctx, user, &org, &team)
+            .await
+            .map(|v| Json(v).into_response()),
+        TeamsRequest::Create { org, name } => teams::create(&ctx, user, &org, &name)
+            .await
+            .map(|v| (StatusCode::CREATED, Json(v)).into_response()),
+        TeamsRequest::Rename {
+            org,
+            team,
+            new_name,
+        } => teams::rename(&ctx, user, &org, &team, &new_name)
+            .await
+            .map(|v| Json(v).into_response()),
+        TeamsRequest::Delete { org, team } => {
+            teams::delete(&ctx, user, &org, &team).await.map(no_content)
+        }
+        TeamsRequest::AddMember {
+            org,
+            team,
+            username,
+        } => teams::add_member(&ctx, user, &org, &team, &username)
+            .await
+            .map(no_content),
+        TeamsRequest::RemoveMember {
+            org,
+            team,
+            username,
+        } => teams::remove_member(&ctx, user, &org, &team, &username)
+            .await
+            .map(no_content),
     };
     res.unwrap_or_else(IntoResponse::into_response)
 }

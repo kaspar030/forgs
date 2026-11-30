@@ -34,8 +34,16 @@
 //!   namespace boundary. It is scoped by the authenticated subject instead;
 //!   see its docs.
 //! * **Per-user queries** — sessions and refresh tokens (not namespace-bound,
-//!   design §3), [`Store::memberships_of_user`] ("my namespaces"): keyed by
-//!   the authenticated user, which the caller cannot choose.
+//!   design §3), [`Store::memberships_of_user`] ("my namespaces"),
+//!   [`Store::memberships_of_user_effective`], [`Store::teams_of_user`]:
+//!   keyed by the authenticated user, which the caller cannot choose.
+//! * **Teams** ([`Store::create_team`] and friends) — org-level structure,
+//!   like the namespace tree; the caller (forgs-http) checks the org role.
+//!   A team's *memberships* still go through [`NsScope`], which fences them
+//!   to the team's own org.
+//! * **[`Store::search_users`]** — bounded by the `within` nodes the caller
+//!   passes (the subtrees it may see), returning only users who are members
+//!   there; [`Store::search_users_all`] is the server-admin variant.
 //! * **SSH public keys** — per-user listing and deletion keyed by the
 //!   authenticated user, and the lookup by fingerprint
 //!   ([`SshKeyStore`](forgs::SshKeyStore)), which the SSH server asks only
@@ -70,6 +78,7 @@ mod pending;
 mod scoped;
 mod ssh_keys;
 mod sweep;
+mod teams;
 mod tokens;
 mod tombstones;
 mod users;
@@ -85,13 +94,14 @@ use sqlx::SqlitePool;
 pub use credentials::{ConsumedApiKey, ConsumedSession, GrantRow};
 pub use error::StoreError;
 pub use migrate::{migrate, SCHEMA_VERSION};
-pub use ns::{Membership, NsNode};
+pub use ns::{Membership, NsNode, RoleSource, RoleVia};
 pub use pending::{ApprovedDevice, LiveCounts, PendingDevice, PendingSignup};
 pub use scoped::{
     ApiKeyCap, ApiKeyRow, AuditEntry, AuditRow, MemberRow, NewApiKey, NewGrant, NsScope,
 };
 pub use ssh_keys::SshKey;
 pub use sweep::SweepCounts;
+pub use teams::Team;
 pub use tombstones::{ReleaseCause, ReleaseLimit, Tombstone, DEFAULT_RELEASE_LIMIT};
 pub use users::{Identity, NewIdentity, NewSignup, User, UserState};
 

@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.4.0 — unreleased
+
+### Added
+
+- **Teams** (docs/design.md §2). A team is a named group of users inside one
+  org (a root node of a user-named kind; never an app-created root such as a
+  `server` node, nor a personal node). Migration 0011 adds `forgs_team` and
+  `forgs_team_member`; a trigger drops a team's membership rows when the team
+  (or its org) is deleted.
+  - `forgs::TeamId`, `SubjectKind::Team`, `SubjectKey::team(org, team)`
+    (renders `<org>/team:<team>`, round-trips through `parse`, ids
+    canonicalised) and `SubjectKey::team_ids`.
+  - Store: `create_team`, `rename_team`, `delete_team`, `team`,
+    `team_by_name`, `teams_of_org` (with member counts), `team_members`,
+    `add_team_member`, `remove_team_member`, `teams_of_user`;
+    `forgs_store::Team`.
+  - **Fence**: a team subject may hold memberships only on its own org node
+    or below it (`StoreError::OutsideTeamOrg`); an unknown team, or a key
+    naming the wrong org, is `StoreError::Dangling`. `create_team` on a
+    non-org is `StoreError::NotAnOrg`.
+  - **Inheritance**: `role_chain` / `effective_role` for a user count the
+    rows of every team they are in (max per node; one entry per chain node).
+    `Store::role_sources(node, user)` lists each contributing row with
+    `RoleVia::{Direct, Team { id, name }}`;
+    `Store::memberships_of_user_effective` lists direct and team rows.
+  - Removing a user from a team, removing a team's membership, and deleting
+    a team purge the workload tokens of keys that died with it, as
+    `remove_member` does.
+- **Member-manager role**: `AuthContextBuilder::member_manager_role(Role)`
+  (default: the ladder's highest role, so nothing changes). A manager below
+  the highest role cannot grant a role above their own, nor change or remove
+  a member whose direct role is above their own (`StoreError::Escalation`,
+  `403`, audited as `member.set.denied` / `member.remove.denied`).
+- `Store::search_users(prefix, within, limit)`: active users with a direct or
+  team membership in the `within` subtrees, prefix-matched
+  case-insensitively on username or display name (`%`/`_` literal, max 100).
+  `Store::search_users_all` is the server-admin variant.
+- `POST /auth/members` `set` / `remove` accept `subject` (`team:<name>`, or a
+  rendered `user:` / team key) instead of `username`; `list` rows carry
+  `team_id` / `team_name`.
+- `POST /auth/teams` (`forgs::api::TeamsRequest`: `list`, `members`,
+  `create`, `rename`, `delete`, `add_member`, `remove_member`;
+  `TeamInfo`, `TeamList`, `TeamMemberList`). Reads need a role on the org,
+  changes the org's highest role. Audited as `team.create`, `team.rename`,
+  `team.delete`, `team.member.add`, `team.member.remove` (`*.denied` on
+  refusal). Framework-agnostic `forgs_http::teams`.
+- forgs-client: `set_member_subject`, `remove_member_subject`, `list_teams`,
+  `list_team_members`, `create_team`, `rename_team`, `delete_team`,
+  `add_team_member`, `remove_team_member`.
+
+### Breaking
+
+- `SubjectKind` gains `Team`: exhaustive matches need an arm. `team` is a
+  reserved label: `SubjectKind::app("team")` is `None`, and a `team` entry in
+  `app_kinds` never shadows the core kind.
+- `MembersRequest::Set` / `Remove`: `username` is `Option<String>`, and a new
+  `subject: Option<String>`; exactly one must be given (`400` otherwise).
+  The JSON with `username` is unchanged.
+- `MemberInfo` and `forgs_store::MemberRow` gain `team_id` / `team_name`.
+- `NsScope::set_member_guarded` and `remove_member_guarded` take
+  `min_actor: Role` (pass `roles().highest()` for the old behaviour).
+  `forgs_http::members::set` / `remove` take a `MemberTarget`.
+- `StoreError` gains `Escalation`, `OutsideTeamOrg`, `NotAnOrg`.
+- `NsScope::set_member` runs in a transaction and fences team subjects.
+- An API key's creator is live through a team membership too, so such keys
+  now redeem (and die when the team membership goes).
+- The last-admin guard counts direct, active user admins only: an admin
+  through a team never satisfies it.
+- `teams` is a reserved provider name.
+
 ## 0.3.0 — unreleased
 
 ### Added

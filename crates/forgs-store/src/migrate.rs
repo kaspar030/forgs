@@ -26,6 +26,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (8, include_str!("../migrations/0008_token_hash_checks.sql")),
     (9, include_str!("../migrations/0009_ssh_keys.sql")),
     (10, include_str!("../migrations/0010_user_pending.sql")),
+    (11, include_str!("../migrations/0011_teams.sql")),
 ];
 
 /// The newest schema version this build knows.

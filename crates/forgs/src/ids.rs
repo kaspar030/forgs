@@ -186,6 +186,10 @@ ulid_id!(
     SshKeyId
 );
 ulid_id!(
+    /// A team of users inside one org (a root namespace node).
+    TeamId
+);
+ulid_id!(
     /// A pending approval (device flow / pending registration).
     PendingId
 );

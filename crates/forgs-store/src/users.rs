@@ -132,12 +132,12 @@ pub struct User {
     pub personal_ns: Option<NsNodeId>,
 }
 
-type UserRow = (String, String, Option<String>, String, i64, Option<String>);
+pub(crate) type UserRow = (String, String, Option<String>, String, i64, Option<String>);
 
-const USER_COLS: &str = "u.id, u.username, u.display_name, u.state, u.created_at,
+pub(crate) const USER_COLS: &str = "u.id, u.username, u.display_name, u.state, u.created_at,
      (SELECT n.id FROM forgs_ns_node n WHERE n.personal_of_user_id = u.id)";
 
-fn user_from_row(r: UserRow) -> Result<User> {
+pub(crate) fn user_from_row(r: UserRow) -> Result<User> {
     let (id, username, display_name, state, created_at, personal) = r;
     Ok(User {
         id: parse_id!(UserId, id)?,
@@ -953,4 +953,102 @@ impl Store {
         tx.commit().await?;
         Ok(())
     }
+
+    /// Active users whose username or display name starts with `prefix`
+    /// (case-insensitive, `%` / `_` taken literally) and who hold a
+    /// membership, direct or through a team, on a node in `within` or below
+    /// one. At most `limit` (capped at 100), by username.
+    ///
+    /// The caller passes the subtrees the searcher may see, so a search
+    /// never reveals users outside them. An empty `within` or a blank
+    /// `prefix` finds nobody.
+    ///
+    /// # Errors
+    ///
+    /// A database error, or [`StoreError::CorruptRow`].
+    pub async fn search_users(
+        &self,
+        prefix: &str,
+        within: &[NsNodeId],
+        limit: u32,
+    ) -> Result<Vec<User>> {
+        let prefix = prefix.trim();
+        if within.is_empty() || prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Ids are Crockford base32: no JSON escaping needed.
+        let roots = format!(
+            "[{}]",
+            within
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let rows: Vec<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "WITH RECURSIVE sub(id, depth) AS (
+                 SELECT value, 0 FROM json_each(?1)
+                 UNION
+                 SELECT n.id, sub.depth + 1 FROM forgs_ns_node n
+                   JOIN sub ON n.parent_id = sub.id
+                  WHERE sub.depth < 1000
+             )
+             SELECT {USER_COLS} FROM forgs_user u
+              WHERE u.state = 'active'
+                AND (lower(u.username) LIKE lower(?2) || '%' ESCAPE '\\'
+                     OR lower(u.display_name) LIKE lower(?2) || '%' ESCAPE '\\')
+                AND EXISTS (
+                    SELECT 1 FROM forgs_membership m JOIN sub ON sub.id = m.ns_node_id
+                     WHERE m.user_id = u.id OR m.subject IN {teams})
+              ORDER BY u.username LIMIT ?3",
+            teams = crate::teams::team_keys_of!("u.id"),
+        )))
+        .bind(roots)
+        .bind(escape_like(prefix))
+        .bind(i64::from(limit.min(SEARCH_MAX)))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(user_from_row).collect()
+    }
+
+    /// [`Store::search_users`] over every active user, for a server-wide
+    /// administrator. The caller must have checked that the searcher may
+    /// see every user.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::search_users`].
+    pub async fn search_users_all(&self, prefix: &str, limit: u32) -> Result<Vec<User>> {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {USER_COLS} FROM forgs_user u
+              WHERE u.state = 'active'
+                AND (lower(u.username) LIKE lower(?1) || '%' ESCAPE '\\'
+                     OR lower(u.display_name) LIKE lower(?1) || '%' ESCAPE '\\')
+              ORDER BY u.username LIMIT ?2"
+        )))
+        .bind(escape_like(prefix))
+        .bind(i64::from(limit.min(SEARCH_MAX)))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(user_from_row).collect()
+    }
+}
+
+/// Most results [`Store::search_users`] returns.
+const SEARCH_MAX: u32 = 100;
+
+/// Escape `LIKE` wildcards (`\` is the escape character).
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }

@@ -42,7 +42,9 @@ pub mod username;
 pub mod verify;
 
 pub use authz::{Access, AuthzError, GrantScope, Visibility};
-pub use ids::{ApiKeyId, GrantId, IdError, IdentityId, NsNodeId, PendingId, SshKeyId, UserId};
+pub use ids::{
+    ApiKeyId, GrantId, IdError, IdentityId, NsNodeId, PendingId, SshKeyId, TeamId, UserId,
+};
 pub use role::{Role, RoleLadder};
 pub use rotation::{should_rotate, RotationPolicy};
 pub use schema::{KindSpec, NameRules, Schema};

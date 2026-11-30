@@ -2,7 +2,9 @@
 //! handle's namespace id, so a query spanning namespaces is not expressible
 //! through it.
 
-use forgs::{ApiKeyId, GrantId, NsNodeId, Role, SubjectKey, SubjectKind, TokenHash, UserId};
+use forgs::{
+    ApiKeyId, GrantId, NsNodeId, Role, SubjectKey, SubjectKind, TeamId, TokenHash, UserId,
+};
 
 use crate::credentials::{grant_from_row, GrantDbRow, GrantRow, GRANT_COLS};
 use crate::error::{from_ts, parse_id, ts, ts_opt, Result, StoreError};
@@ -19,7 +21,8 @@ pub struct NsScope<'a> {
     ns: NsNodeId,
 }
 
-/// One member of a namespace (direct membership only).
+/// One member of a namespace (direct membership only: a user, a team, or
+/// another subject).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberRow {
     /// The member.
@@ -28,6 +31,10 @@ pub struct MemberRow {
     pub user_id: Option<UserId>,
     /// The member's username, for user subjects (display only).
     pub username: Option<String>,
+    /// The team id, for team subjects.
+    pub team_id: Option<TeamId>,
+    /// The team's name, for team subjects (display only).
+    pub team_name: Option<String>,
     /// The direct role.
     pub role: Role,
     /// When the membership was created, epoch seconds.
@@ -188,7 +195,14 @@ pub struct ApiKeyCap {
     pub per_creator: Option<u64>,
 }
 
-type MemberDbRow = (String, Option<String>, Option<String>, String, i64);
+type MemberDbRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+);
 
 type AuditDbRow = (
     i64,
@@ -254,92 +268,44 @@ impl<'a> NsScope<'a> {
     /// this node only).
     ///
     /// A user subject must be `user:<valid id>` of an existing user (the
-    /// foreign key gives cascade on user deletion).
+    /// foreign key gives cascade on user deletion). A team subject must name
+    /// an existing team of the org its key names, and this node must be
+    /// that org or below it (the team fence).
     ///
     /// # Errors
     ///
     /// [`StoreError::BadRole`], [`StoreError::BadSubject`],
-    /// [`StoreError::Dangling`] (no such node or user), or a database error.
+    /// [`StoreError::Dangling`] (no such node, user or team),
+    /// [`StoreError::OutsideTeamOrg`], or a database error.
     pub async fn set_member(&self, subject: &SubjectKey, role: Role, now: u64) -> Result<()> {
         let label = self.role_label(role)?;
-        let user = match subject.kind() {
-            SubjectKind::User => Some(subject.user_id().ok_or(StoreError::BadSubject)?),
-            _ => None,
-        };
-        sqlx::query(
-            "INSERT INTO forgs_membership (ns_node_id, subject, user_id, role, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (ns_node_id, subject) DO UPDATE SET role = excluded.role",
-        )
-        .bind(self.ns_s())
-        .bind(subject.to_string())
-        .bind(user.map(|u| u.to_string()))
-        .bind(label)
-        .bind(ts(now)?)
-        .execute(self.store.pool())
-        .await?;
+        let user = Self::member_user(subject)?;
+        let mut tx = self.store.begin().await?;
+        self.write_member_tx(&mut tx, subject, user, label, now)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
-    /// Remove `subject`'s direct membership. Returns whether a row existed.
-    ///
-    /// For a user subject, in the same transaction, the workload tokens
-    /// minted from that user's API keys that are no longer live (the user
-    /// has no remaining membership on the key namespace's chain) are
-    /// deleted. The keys themselves stay, inert, and work again if the user
-    /// is re-added (see [`Store::consume_api_key`]).
-    ///
-    /// # Errors
-    ///
-    /// A database error.
-    pub async fn remove_member(&self, subject: &SubjectKey) -> Result<bool> {
-        let mut tx = self.store.begin().await?;
-        let n = sqlx::query("DELETE FROM forgs_membership WHERE ns_node_id = ?1 AND subject = ?2")
-            .bind(self.ns_s())
-            .bind(subject.to_string())
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        if n > 0 && subject.kind() == SubjectKind::User {
-            if let Some(user) = subject.user_id() {
-                crate::credentials::purge_dead_key_tokens_for_user_tx(&mut tx, &user.to_string())
-                    .await?;
-            }
-        }
-        tx.commit().await?;
-        Ok(n > 0)
-    }
-
-    /// [`NsScope::set_member`] as `actor`, with the last-admin guard, in one
-    /// `BEGIN IMMEDIATE` transaction (so concurrent demotions cannot both
-    /// pass the check):
-    ///
-    /// * `actor` must hold the ladder's highest **effective** role here;
-    /// * a personal node's own user cannot be demoted there;
-    /// * demoting a direct admin who is an active user is refused when no
-    ///   other active user is a direct admin. Disabled users do not count:
-    ///   they keep their memberships but administer nothing.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotAdmin`], [`StoreError::PersonalOwner`],
-    /// [`StoreError::LastAdmin`], or those of [`NsScope::set_member`].
-    pub async fn set_member_guarded(
-        &self,
-        actor: &SubjectKey,
-        subject: &SubjectKey,
-        role: Role,
-        now: u64,
-    ) -> Result<()> {
-        let label = self.role_label(role)?;
-        let user = match subject.kind() {
+    /// The user id a membership row of `subject` carries.
+    fn member_user(subject: &SubjectKey) -> Result<Option<UserId>> {
+        Ok(match subject.kind() {
             SubjectKind::User => Some(subject.user_id().ok_or(StoreError::BadSubject)?),
             _ => None,
-        };
-        let mut tx = self.store.begin().await?;
-        self.check_admin_tx(&mut tx, actor).await?;
-        if role != self.store.roles().highest() {
-            self.check_demotable_tx(&mut tx, subject).await?;
+        })
+    }
+
+    /// Upsert `subject`'s row inside `tx`, fencing a team subject first.
+    async fn write_member_tx(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        subject: &SubjectKey,
+        user: Option<UserId>,
+        label: &str,
+        now: u64,
+    ) -> Result<()> {
+        if subject.kind() == SubjectKind::Team {
+            crate::teams::check_team_fence_tx(tx, self.ns, subject).await?;
         }
         sqlx::query(
             "INSERT INTO forgs_membership (ns_node_id, subject, user_id, role, created_at)
@@ -353,25 +319,131 @@ impl<'a> NsScope<'a> {
         .bind(ts(now)?)
         .execute(&mut *tx)
         .await?;
+        Ok(())
+    }
+
+    /// After `subject`'s row here was deleted inside `tx`: delete the
+    /// workload tokens of every user who may have lost their keys with it
+    /// (the user, or every member of the team).
+    async fn purge_after_remove_tx(
+        tx: &mut sqlx::SqliteConnection,
+        subject: &SubjectKey,
+    ) -> Result<()> {
+        match subject.kind() {
+            SubjectKind::User => {
+                if let Some(user) = subject.user_id() {
+                    crate::credentials::purge_dead_key_tokens_for_user_tx(tx, &user.to_string())
+                        .await?;
+                }
+            }
+            SubjectKind::Team => {
+                if let Some((_, team)) = subject.team_ids() {
+                    crate::teams::purge_team_members_tx(tx, &team.to_string()).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Remove `subject`'s direct membership. Returns whether a row existed.
+    ///
+    /// For a user subject, in the same transaction, the workload tokens
+    /// minted from that user's API keys that are no longer live (the user
+    /// has no remaining membership on the key namespace's chain, direct or
+    /// through a team) are deleted; for a team subject, those of every
+    /// member of the team. The keys themselves stay, inert, and work again if the user
+    /// is re-added (see [`Store::consume_api_key`]).
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn remove_member(&self, subject: &SubjectKey) -> Result<bool> {
+        let mut tx = self.store.begin().await?;
+        let n = sqlx::query("DELETE FROM forgs_membership WHERE ns_node_id = ?1 AND subject = ?2")
+            .bind(self.ns_s())
+            .bind(subject.to_string())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if n > 0 {
+            Self::purge_after_remove_tx(&mut tx, subject).await?;
+        }
+        tx.commit().await?;
+        Ok(n > 0)
+    }
+
+    /// [`NsScope::set_member`] as `actor`, with the last-admin guard, in one
+    /// `BEGIN IMMEDIATE` transaction (so concurrent demotions cannot both
+    /// pass the check):
+    ///
+    /// * `actor` must hold at least `min_actor` as its **effective** role
+    ///   here (teams included); pass the ladder's highest role for
+    ///   "admins only";
+    /// * no escalation: an actor below the ladder's highest role cannot grant
+    ///   a role above its own, nor change a member whose **direct** role here
+    ///   is above its own;
+    /// * a personal node's own user cannot be demoted there;
+    /// * demoting a direct admin who is an active user is refused when no
+    ///   other active user is a direct admin. Only direct user rows count:
+    ///   disabled users keep their memberships but administer nothing, and a
+    ///   role held through a team never satisfies the guard.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotAdmin`], [`StoreError::Escalation`],
+    /// [`StoreError::PersonalOwner`], [`StoreError::LastAdmin`], or those of
+    /// [`NsScope::set_member`].
+    pub async fn set_member_guarded(
+        &self,
+        actor: &SubjectKey,
+        subject: &SubjectKey,
+        role: Role,
+        min_actor: Role,
+        now: u64,
+    ) -> Result<()> {
+        let label = self.role_label(role)?;
+        let user = Self::member_user(subject)?;
+        let mut tx = self.store.begin().await?;
+        let actor_role = self.check_actor_tx(&mut tx, actor, min_actor).await?;
+        if actor_role < self.store.roles().highest() {
+            if role > actor_role {
+                return Err(StoreError::Escalation);
+            }
+            self.check_not_above_tx(&mut tx, subject, actor_role)
+                .await?;
+        }
+        if role != self.store.roles().highest() {
+            self.check_demotable_tx(&mut tx, subject).await?;
+        }
+        self.write_member_tx(&mut tx, subject, user, label, now)
+            .await?;
         tx.commit().await?;
         Ok(())
     }
 
     /// [`NsScope::remove_member`] as `actor`, with the guard of
-    /// [`NsScope::set_member_guarded`], in one transaction. Returns whether
-    /// a row existed (a missing row is not an error, as there).
+    /// [`NsScope::set_member_guarded`] (including the no-escalation rule),
+    /// in one transaction. Returns whether a row existed (a missing row is
+    /// not an error, as there).
     ///
     /// # Errors
     ///
-    /// [`StoreError::NotAdmin`], [`StoreError::PersonalOwner`],
-    /// [`StoreError::LastAdmin`], or a database error.
+    /// [`StoreError::NotAdmin`], [`StoreError::Escalation`],
+    /// [`StoreError::PersonalOwner`], [`StoreError::LastAdmin`], or a
+    /// database error.
     pub async fn remove_member_guarded(
         &self,
         actor: &SubjectKey,
         subject: &SubjectKey,
+        min_actor: Role,
     ) -> Result<bool> {
         let mut tx = self.store.begin().await?;
-        self.check_admin_tx(&mut tx, actor).await?;
+        let actor_role = self.check_actor_tx(&mut tx, actor, min_actor).await?;
+        if actor_role < self.store.roles().highest() {
+            self.check_not_above_tx(&mut tx, subject, actor_role)
+                .await?;
+        }
         self.check_demotable_tx(&mut tx, subject).await?;
         let n = sqlx::query("DELETE FROM forgs_membership WHERE ns_node_id = ?1 AND subject = ?2")
             .bind(self.ns_s())
@@ -379,27 +451,48 @@ impl<'a> NsScope<'a> {
             .execute(&mut *tx)
             .await?
             .rows_affected();
-        if n > 0 && subject.kind() == SubjectKind::User {
-            if let Some(user) = subject.user_id() {
-                crate::credentials::purge_dead_key_tokens_for_user_tx(&mut tx, &user.to_string())
-                    .await?;
-            }
+        if n > 0 {
+            Self::purge_after_remove_tx(&mut tx, subject).await?;
         }
         tx.commit().await?;
         Ok(n > 0)
     }
 
-    /// `actor` holds the highest effective role here, read inside `tx`.
-    async fn check_admin_tx(
+    /// `actor` holds at least `min` as its effective role here (teams
+    /// included), read inside `tx`. Returns that role.
+    async fn check_actor_tx(
         &self,
         tx: &mut sqlx::SqliteConnection,
         actor: &SubjectKey,
-    ) -> Result<()> {
+        min: Role,
+    ) -> Result<Role> {
         let chain = self.store.role_chain_on(&mut *tx, self.ns, actor).await?;
         match forgs::authz::effective_role(&chain) {
-            Some(r) if r.satisfies(self.store.roles().highest()) => Ok(()),
+            Some(r) if r.satisfies(min) => Ok(r),
             _ => Err(StoreError::NotAdmin),
         }
+    }
+
+    /// `subject`'s direct role here is not above `actor_role`.
+    async fn check_not_above_tx(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        subject: &SubjectKey,
+        actor_role: Role,
+    ) -> Result<()> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT role FROM forgs_membership WHERE ns_node_id = ?1 AND subject = ?2",
+        )
+        .bind(self.ns_s())
+        .bind(subject.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((r,)) = row {
+            if self.parse_role(&r)? > actor_role {
+                return Err(StoreError::Escalation);
+            }
+        }
+        Ok(())
     }
 
     /// Removing or demoting `subject` here keeps an active direct admin and
@@ -439,7 +532,8 @@ impl<'a> NsScope<'a> {
         Ok(())
     }
 
-    /// Some active user other than `subject` is a direct admin here.
+    /// Some active user other than `subject` is a direct admin here. Team
+    /// rows carry no `user_id`, so a role held through a team never counts.
     async fn check_other_active_admin_tx(
         &self,
         tx: &mut sqlx::SqliteConnection,
@@ -492,8 +586,9 @@ impl<'a> NsScope<'a> {
     /// parses, or a database error.
     pub async fn list_members(&self) -> Result<Vec<MemberRow>> {
         let rows: Vec<MemberDbRow> = sqlx::query_as(
-            "SELECT m.subject, m.user_id, u.username, m.role, m.created_at
+            "SELECT m.subject, m.user_id, u.username, t.name, m.role, m.created_at
                FROM forgs_membership m LEFT JOIN forgs_user u ON u.id = m.user_id
+               LEFT JOIN forgs_team t ON m.subject = t.org_ns_node_id || '/team:' || t.id
               WHERE m.ns_node_id = ?1 ORDER BY m.subject",
         )
         .bind(self.ns_s())
@@ -515,8 +610,9 @@ impl<'a> NsScope<'a> {
         limit: u32,
     ) -> Result<Vec<MemberRow>> {
         let rows: Vec<MemberDbRow> = sqlx::query_as(
-            "SELECT m.subject, m.user_id, u.username, m.role, m.created_at
+            "SELECT m.subject, m.user_id, u.username, t.name, m.role, m.created_at
                FROM forgs_membership m LEFT JOIN forgs_user u ON u.id = m.user_id
+               LEFT JOIN forgs_team t ON m.subject = t.org_ns_node_id || '/team:' || t.id
               WHERE m.ns_node_id = ?1 AND (?2 IS NULL OR m.subject > ?2)
               ORDER BY m.subject LIMIT ?3",
         )
@@ -530,12 +626,16 @@ impl<'a> NsScope<'a> {
 
     fn members_from_rows(&self, rows: Vec<MemberDbRow>) -> Result<Vec<MemberRow>> {
         rows.into_iter()
-            .map(|(subject, user, username, role, created_at)| {
+            .map(|(subject, user, username, team_name, role, created_at)| {
+                let key = SubjectKey::parse_with(&subject, self.store.app_subject_kinds())
+                    .ok_or_else(|| crate::error::corrupt("subject", &subject))?;
+                let team_id = key.team_ids().map(|(_, t)| t);
                 Ok(MemberRow {
-                    subject: SubjectKey::parse_with(&subject, self.store.app_subject_kinds())
-                        .ok_or_else(|| crate::error::corrupt("subject", &subject))?,
+                    subject: key,
                     user_id: user.map(|u| parse_id!(UserId, u)).transpose()?,
                     username,
+                    team_id,
+                    team_name,
                     role: self.parse_role(&role)?,
                     created_at: from_ts(created_at),
                 })

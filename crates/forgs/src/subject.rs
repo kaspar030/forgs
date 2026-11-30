@@ -13,7 +13,9 @@
 //!   keyed on GitHub's immutable numeric ids. The `gha` namespace slot is a
 //!   per-issuer label, not a namespace node;
 //! * `01J…/workload:agent:builder` — a named API-key identity, scoped by the
-//!   id of the namespace node that minted it.
+//!   id of the namespace node that minted it;
+//! * `01J…/team:01J…` — a team, by immutable [`TeamId`], scoped by the id of
+//!   the org (root namespace node) that owns it.
 //!
 //! [`SubjectKey::parse`] splits at the first `/` **only when it comes before
 //! the first `:`**, then at the first `:`. So ids may themselves contain `/`
@@ -21,11 +23,12 @@
 //! can contain neither.
 //!
 //! The namespace slot is optional (a user is not addressed "in their personal
-//! namespace"), and there are no group subjects.
+//! namespace"). A team is the one group subject: its members inherit
+//! whatever the team holds (docs/design.md §2).
 
 use std::fmt;
 
-use crate::ids::{NsNodeId, UserId};
+use crate::ids::{NsNodeId, TeamId, UserId};
 
 /// Which authentication path produced a [`Subject`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -34,8 +37,11 @@ pub enum SubjectKind {
     User,
     /// A CI workload, authenticated by an exchanged workload token.
     Workload,
+    /// A team of users inside one org: `<org id>/team:<team id>`. Its
+    /// members inherit every role the team holds.
+    Team,
     /// An app-defined kind (fleet: `node`). The label must be `[a-z_]+` and
-    /// not `user` or `workload`; see [`SubjectKind::app`].
+    /// not `user`, `workload` or `team`; see [`SubjectKind::app`].
     App(&'static str),
 }
 
@@ -55,6 +61,7 @@ impl SubjectKind {
         match self {
             SubjectKind::User => "user",
             SubjectKind::Workload => "workload",
+            SubjectKind::Team => "team",
             SubjectKind::App(label) => label,
         }
     }
@@ -65,6 +72,7 @@ fn valid_app_label(label: &str) -> bool {
         && label.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
         && label != "user"
         && label != "workload"
+        && label != "team"
 }
 
 impl fmt::Display for SubjectKind {
@@ -98,13 +106,40 @@ impl SubjectKey {
         }
     }
 
+    /// A team's key: `<org>/team:<team>`.
+    #[must_use]
+    pub fn team(org: NsNodeId, team: TeamId) -> Self {
+        Self {
+            ns: Some(org.to_string()),
+            kind: SubjectKind::Team,
+            id: team.to_string(),
+        }
+    }
+
+    /// The org and team ids, if this is a team key.
+    #[must_use]
+    pub fn team_ids(&self) -> Option<(NsNodeId, TeamId)> {
+        if self.kind != SubjectKind::Team {
+            return None;
+        }
+        let org = NsNodeId::parse(self.ns.as_deref()?).ok()?;
+        let team = TeamId::parse(&self.id).ok()?;
+        Some((org, team))
+    }
+
     /// A key from parts.
     ///
     /// Returns `None` if the parts would not round-trip through
     /// [`SubjectKey::parse`]: an empty namespace or id, a namespace containing
-    /// `/` or `:`, an app kind with an invalid label, or an id with a newline.
+    /// `/` or `:`, an app kind with an invalid label, an id with a newline,
+    /// or a team key whose namespace and id are not a node id and a team id.
     #[must_use]
     pub fn new(ns: Option<&str>, kind: SubjectKind, id: &str) -> Option<Self> {
+        if kind == SubjectKind::Team {
+            let org = NsNodeId::parse(ns?).ok()?;
+            let team = TeamId::parse(id).ok()?;
+            return Some(Self::team(org, team));
+        }
         if let Some(ns) = ns {
             if ns.is_empty() || ns.contains(['/', ':']) || has_control(ns) {
                 return None;
@@ -182,6 +217,8 @@ impl SubjectKey {
     /// * `workload:key:<id>` must carry an id, re-rendered canonically;
     /// * `workload:agent:<name>` must pass [`normalise_service_name`] and is
     ///   lowercased;
+    /// * `<org>/team:<team>` must carry a node id and a team id, both
+    ///   re-rendered canonically;
     /// * any other workload id that is an `owner/name` repo (the legacy
     ///   name-keyed shape) is lowercased, as [`normalise_repo`] does.
     ///
@@ -206,6 +243,10 @@ impl SubjectKey {
             SubjectKind::Workload => {
                 self.id = canonical_workload_id(&self.id)?;
             }
+            SubjectKind::Team => {
+                let (org, team) = self.team_ids()?;
+                return Some(Self::team(org, team));
+            }
             SubjectKind::App(_) => {}
         }
         Some(self)
@@ -221,7 +262,15 @@ impl SubjectKey {
         let kind = match kind {
             "user" => SubjectKind::User,
             "workload" => SubjectKind::Workload,
-            other => SubjectKind::App(app_kinds.iter().copied().find(|k| *k == other)?),
+            "team" => SubjectKind::Team,
+            // Core labels are matched above, so an `app_kinds` entry
+            // spelling one (`team`) can never shadow it.
+            other => SubjectKind::App(
+                app_kinds
+                    .iter()
+                    .copied()
+                    .find(|k| *k == other && valid_app_label(k))?,
+            ),
         };
         Self::new(ns, kind, id)
     }
@@ -667,6 +716,37 @@ mod tests {
         ] {
             assert_eq!(SubjectKey::parse(&k.to_string()), Some(k));
         }
+    }
+
+    #[test]
+    fn team_keys_round_trip_and_canonicalise() {
+        let org = NsNodeId::from_parts(1, 2);
+        let team = TeamId::from_parts(3, 4);
+        let key = SubjectKey::team(org, team);
+        assert_eq!(key.to_string(), format!("{org}/team:{team}"));
+        assert_eq!(key.kind(), SubjectKind::Team);
+        assert_eq!(SubjectKey::parse(&key.to_string()), Some(key.clone()));
+        assert_eq!(key.team_ids(), Some((org, team)));
+        assert_eq!(key.user_id(), None);
+        let lower = key.to_string().to_ascii_lowercase();
+        assert_eq!(SubjectKey::parse(&lower), Some(key.clone()));
+        for bad in [
+            format!("team:{team}"),
+            format!("acme/team:{team}"),
+            format!("{org}/team:core"),
+            format!("{org}/team:"),
+        ] {
+            assert_eq!(SubjectKey::parse(&bad), None, "{bad:?}");
+        }
+        assert!(SubjectKey::new(None, SubjectKind::Team, &team.to_string()).is_none());
+        assert_eq!(SubjectKind::app("team"), None);
+        assert!(SubjectKey::new(Some("x"), SubjectKind::App("team"), "y").is_none());
+        // `team` in app_kinds never shadows the core kind.
+        assert_eq!(SubjectKey::parse_with("x/team:y", &["team"]), None);
+        assert_eq!(
+            SubjectKey::parse_with(&key.to_string(), &["node"]),
+            Some(key)
+        );
     }
 
     #[test]

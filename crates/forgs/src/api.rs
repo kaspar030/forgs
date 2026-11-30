@@ -507,21 +507,32 @@ pub enum MembersRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
-    /// Add a user, or change their role.
+    /// Add a user or team, or change their role. Exactly one of `username`
+    /// and `subject` must be given.
     Set {
         /// The namespace (id or path).
         namespace: String,
         /// The user's current username.
-        username: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        /// A team (`team:<name>`, a team of the namespace's org) or a
+        /// rendered subject key (`user:<id>`, `<org>/team:<id>`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<String>,
         /// A role label from the app's ladder.
         role: String,
     },
-    /// Remove a user's direct membership.
+    /// Remove a user's or team's direct membership. Exactly one of
+    /// `username` and `subject` must be given.
     Remove {
         /// The namespace (id or path).
         namespace: String,
         /// The user's current username.
-        username: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        /// As in [`MembersRequest::Set`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<String>,
     },
 }
 
@@ -536,8 +547,124 @@ pub struct MemberInfo {
     /// The username, for user members. Display only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    /// The team id, for team members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    /// The team name, for team members. Display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
     /// The role label.
     pub role: String,
+}
+
+/// A request to `POST /auth/teams`: manage an org's teams.
+///
+/// `org` is a root namespace node (id or path); `team` is a team name or a
+/// team id. Listing needs a role on the org; every change needs the
+/// ladder's highest role there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TeamsRequest {
+    /// The org's teams.
+    List {
+        /// The org (id or path).
+        org: String,
+    },
+    /// A team's members.
+    Members {
+        /// The org (id or path).
+        org: String,
+        /// The team (name or id).
+        team: String,
+    },
+    /// Create a team.
+    Create {
+        /// The org (id or path).
+        org: String,
+        /// The team's name.
+        name: String,
+    },
+    /// Rename a team. Its id, memberships and members are kept.
+    Rename {
+        /// The org (id or path).
+        org: String,
+        /// The team (name or id).
+        team: String,
+        /// The new name.
+        new_name: String,
+    },
+    /// Delete a team and every membership it holds.
+    Delete {
+        /// The org (id or path).
+        org: String,
+        /// The team (name or id).
+        team: String,
+    },
+    /// Add a user to a team.
+    AddMember {
+        /// The org (id or path).
+        org: String,
+        /// The team (name or id).
+        team: String,
+        /// The user's current username.
+        username: String,
+    },
+    /// Remove a user from a team.
+    RemoveMember {
+        /// The org (id or path).
+        org: String,
+        /// The team (name or id).
+        team: String,
+        /// The user's current username.
+        username: String,
+    },
+}
+
+/// One team.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamInfo {
+    /// The team id.
+    pub id: String,
+    /// The org's node id.
+    pub org: String,
+    /// The team's name.
+    pub name: String,
+    /// The rendered subject key (`<org>/team:<id>`), for membership.
+    pub subject: String,
+    /// How many users are in the team.
+    pub member_count: u64,
+    /// When it was created, epoch seconds.
+    pub created_at: u64,
+}
+
+/// An org's teams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamList {
+    /// The org's node id.
+    pub org: String,
+    /// The teams, by name.
+    pub teams: Vec<TeamInfo>,
+}
+
+/// One member of a team.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamMemberInfo {
+    /// The user id.
+    pub user_id: String,
+    /// The username. Display only.
+    pub username: String,
+    /// The display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+/// A team's members.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamMemberList {
+    /// The team.
+    pub team: TeamInfo,
+    /// The members, by username.
+    pub members: Vec<TeamMemberInfo>,
 }
 
 /// A namespace's direct members.
@@ -1113,6 +1240,59 @@ mod tests {
     }
 
     #[test]
+    fn team_shapes() {
+        round_trip(
+            &TeamsRequest::List { org: "acme".into() },
+            &json!({"action": "list", "org": "acme"}),
+        );
+        round_trip(
+            &TeamsRequest::Rename {
+                org: "acme".into(),
+                team: "core".into(),
+                new_name: "devs".into(),
+            },
+            &json!({"action": "rename", "org": "acme", "team": "core", "new_name": "devs"}),
+        );
+        round_trip(
+            &TeamsRequest::AddMember {
+                org: "acme".into(),
+                team: "core".into(),
+                username: "bob".into(),
+            },
+            &json!({"action": "add_member", "org": "acme", "team": "core", "username": "bob"}),
+        );
+        let team = TeamInfo {
+            id: "01T".into(),
+            org: "01O".into(),
+            name: "core".into(),
+            subject: "01O/team:01T".into(),
+            member_count: 2,
+            created_at: 7,
+        };
+        round_trip(
+            &TeamMemberList {
+                team: team.clone(),
+                members: vec![TeamMemberInfo {
+                    user_id: "01U".into(),
+                    username: "bob".into(),
+                    display_name: None,
+                }],
+            },
+            &json!({"team": {"id": "01T", "org": "01O", "name": "core",
+                    "subject": "01O/team:01T", "member_count": 2, "created_at": 7},
+                    "members": [{"user_id": "01U", "username": "bob"}]}),
+        );
+        round_trip(
+            &TeamList {
+                org: "01O".into(),
+                teams: vec![team],
+            },
+            &json!({"org": "01O", "teams": [{"id": "01T", "org": "01O", "name": "core",
+                    "subject": "01O/team:01T", "member_count": 2, "created_at": 7}]}),
+        );
+    }
+
+    #[test]
     fn members_and_rename_shapes() {
         round_trip(
             &MembersRequest::List {
@@ -1133,15 +1313,26 @@ mod tests {
         round_trip(
             &MembersRequest::Set {
                 namespace: "acme".into(),
-                username: "bob".into(),
+                username: Some("bob".into()),
+                subject: None,
                 role: "write".into(),
             },
             &json!({"action": "set", "namespace": "acme", "username": "bob", "role": "write"}),
         );
         round_trip(
+            &MembersRequest::Set {
+                namespace: "acme".into(),
+                username: None,
+                subject: Some("team:core".into()),
+                role: "write".into(),
+            },
+            &json!({"action": "set", "namespace": "acme", "subject": "team:core", "role": "write"}),
+        );
+        round_trip(
             &MembersRequest::Remove {
                 namespace: "acme".into(),
-                username: "bob".into(),
+                username: Some("bob".into()),
+                subject: None,
             },
             &json!({"action": "remove", "namespace": "acme", "username": "bob"}),
         );
@@ -1152,6 +1343,8 @@ mod tests {
                     subject: "user:01J".into(),
                     user_id: Some("01J".into()),
                     username: Some("bob".into()),
+                    team_id: None,
+                    team_name: None,
                     role: "admin".into(),
                 }],
                 next: None,

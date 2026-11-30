@@ -3054,6 +3054,7 @@ async fn two_admin_team(s: &Store) -> (UserId, UserId, NsNodeId) {
             &SubjectKey::user(alice),
             &SubjectKey::user(bob),
             s.roles().highest(),
+            s.roles().highest(),
             NOW,
         )
         .await
@@ -3072,48 +3073,72 @@ async fn guarded_membership_writes_keep_an_active_admin() {
     // A non-admin actor is refused, even for a harmless change.
     s.scoped(t).set_member(&kc, low, NOW).await.unwrap();
     assert!(matches!(
-        s.scoped(t).set_member_guarded(&kc, &kc, low, NOW).await,
+        s.scoped(t)
+            .set_member_guarded(&kc, &kc, low, s.roles().highest(), NOW)
+            .await,
         Err(StoreError::NotAdmin)
     ));
     assert!(matches!(
-        s.scoped(t).remove_member_guarded(&kc, &kb).await,
+        s.scoped(t)
+            .remove_member_guarded(&kc, &kb, s.roles().highest())
+            .await,
         Err(StoreError::NotAdmin)
     ));
     // Bob demotes alice; then bob is the last admin and cannot leave.
     s.scoped(t)
-        .set_member_guarded(&kb, &ka, low, NOW)
+        .set_member_guarded(&kb, &ka, low, s.roles().highest(), NOW)
         .await
         .unwrap();
     assert!(matches!(
-        s.scoped(t).set_member_guarded(&kb, &kb, low, NOW).await,
+        s.scoped(t)
+            .set_member_guarded(&kb, &kb, low, s.roles().highest(), NOW)
+            .await,
         Err(StoreError::LastAdmin)
     ));
     assert!(matches!(
-        s.scoped(t).remove_member_guarded(&kb, &kb).await,
+        s.scoped(t)
+            .remove_member_guarded(&kb, &kb, s.roles().highest())
+            .await,
         Err(StoreError::LastAdmin)
     ));
     // Demoted alice lost the actor check.
     assert!(matches!(
-        s.scoped(t).remove_member_guarded(&ka, &kb).await,
+        s.scoped(t)
+            .remove_member_guarded(&ka, &kb, s.roles().highest())
+            .await,
         Err(StoreError::NotAdmin)
     ));
     // Re-promote alice and disable her: a disabled admin does not count.
     s.scoped(t)
-        .set_member_guarded(&kb, &ka, high, NOW)
+        .set_member_guarded(&kb, &ka, high, s.roles().highest(), NOW)
         .await
         .unwrap();
     let orphaned = s.set_user_state(alice, UserState::Disabled).await.unwrap();
     assert!(orphaned.is_empty(), "bob is still active");
     assert!(matches!(
-        s.scoped(t).remove_member_guarded(&kb, &kb).await,
+        s.scoped(t)
+            .remove_member_guarded(&kb, &kb, s.roles().highest())
+            .await,
         Err(StoreError::LastAdmin)
     ));
     // ...but she can be removed (she is not an active admin).
-    assert!(s.scoped(t).remove_member_guarded(&kb, &ka).await.unwrap());
+    assert!(s
+        .scoped(t)
+        .remove_member_guarded(&kb, &ka, s.roles().highest())
+        .await
+        .unwrap());
     // Removing a non-member is a no-op, not an error.
-    assert!(!s.scoped(t).remove_member_guarded(&kb, &ka).await.unwrap());
+    assert!(!s
+        .scoped(t)
+        .remove_member_guarded(&kb, &ka, s.roles().highest())
+        .await
+        .unwrap());
     // Non-admin targets are unaffected by the count.
-    assert!(s.scoped(t).remove_member_guarded(&kb, &kc).await.unwrap());
+    assert!(s
+        .scoped(t)
+        .remove_member_guarded(&kb, &kc, s.roles().highest())
+        .await
+        .unwrap());
 }
 
 #[tokio::test]
@@ -3125,21 +3150,27 @@ async fn a_personal_nodes_owner_cannot_be_evicted_or_demoted() {
     let (ka, kb) = (SubjectKey::user(alice), SubjectKey::user(bob));
     let high = s.roles().highest();
     s.scoped(a)
-        .set_member_guarded(&ka, &kb, high, NOW)
+        .set_member_guarded(&ka, &kb, high, s.roles().highest(), NOW)
         .await
         .unwrap();
     assert!(matches!(
-        s.scoped(a).remove_member_guarded(&kb, &ka).await,
+        s.scoped(a)
+            .remove_member_guarded(&kb, &ka, s.roles().highest())
+            .await,
         Err(StoreError::PersonalOwner)
     ));
     assert!(matches!(
         s.scoped(a)
-            .set_member_guarded(&kb, &ka, s.roles().lowest(), NOW)
+            .set_member_guarded(&kb, &ka, s.roles().lowest(), s.roles().highest(), NOW)
             .await,
         Err(StoreError::PersonalOwner)
     ));
     // Alice can still remove her co-admin.
-    assert!(s.scoped(a).remove_member_guarded(&ka, &kb).await.unwrap());
+    assert!(s
+        .scoped(a)
+        .remove_member_guarded(&ka, &kb, s.roles().highest())
+        .await
+        .unwrap());
 }
 
 #[tokio::test]
@@ -3160,11 +3191,11 @@ async fn deleting_or_disabling_a_sole_admin_is_refused_or_reported() {
     let high = s.roles().highest();
     let (ka, kb) = (SubjectKey::user(alice), SubjectKey::user(bob));
     s.scoped(t)
-        .set_member_guarded(&kb, &ka, high, NOW)
+        .set_member_guarded(&kb, &ka, high, s.roles().highest(), NOW)
         .await
         .unwrap();
     s.scoped(t)
-        .set_member_guarded(&ka, &kb, s.roles().lowest(), NOW)
+        .set_member_guarded(&ka, &kb, s.roles().lowest(), s.roles().highest(), NOW)
         .await
         .unwrap();
     assert_eq!(s.sole_admin_of(alice).await.unwrap(), vec![t]);
@@ -3187,7 +3218,7 @@ async fn deleting_or_disabling_a_sole_admin_is_refused_or_reported() {
     s.set_user_state(alice, UserState::Active).await.unwrap();
     // With a second active admin, deleting works.
     s.scoped(t)
-        .set_member_guarded(&ka, &kb, high, NOW)
+        .set_member_guarded(&ka, &kb, high, s.roles().highest(), NOW)
         .await
         .unwrap();
     s.delete_user(alice, None, NOW).await.unwrap();
@@ -3207,14 +3238,18 @@ async fn concurrent_mutual_demotions_leave_an_admin() {
             .unwrap();
         let (alice, bob, t) = two_admin_team(&s).await;
         let (ka, kb) = (SubjectKey::user(alice), SubjectKey::user(bob));
-        let low = s.roles().lowest();
+        let (low, high) = (s.roles().lowest(), s.roles().highest());
         let (s1, s2) = (s.clone(), s.clone());
         let (ka1, kb1, ka2, kb2) = (ka.clone(), kb.clone(), ka.clone(), kb.clone());
         let (r1, r2) = tokio::join!(
-            async move { s1.scoped(t).set_member_guarded(&ka1, &kb1, low, NOW).await },
+            async move {
+                s1.scoped(t)
+                    .set_member_guarded(&ka1, &kb1, low, high, NOW)
+                    .await
+            },
             async move {
                 s2.scoped(t)
-                    .remove_member_guarded(&kb2, &ka2)
+                    .remove_member_guarded(&kb2, &ka2, high)
                     .await
                     .map(|_| ())
             },
@@ -3699,7 +3734,9 @@ async fn a_pending_admin_does_not_count_as_a_co_admin() {
     s.scoped(t).set_member(&kb, high, NOW).await.unwrap();
     assert_eq!(s.sole_admin_of(alice).await.unwrap(), vec![t]);
     assert!(matches!(
-        s.scoped(t).remove_member_guarded(&ka, &ka).await,
+        s.scoped(t)
+            .remove_member_guarded(&ka, &ka, s.roles().highest())
+            .await,
         Err(StoreError::LastAdmin)
     ));
     // Setting alice pending reports the orphan, like disabling.
@@ -3707,4 +3744,428 @@ async fn a_pending_admin_does_not_count_as_a_co_admin() {
         s.set_user_state(alice, UserState::Pending).await.unwrap(),
         vec![t]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Teams
+// ---------------------------------------------------------------------------
+
+/// tau-like: user-named `org` roots with `project` children, and an
+/// app-created `server` root.
+fn tau() -> Schema {
+    Schema::builder()
+        .kind(
+            "org",
+            KindSpec::root().children(&["project"]).personal_for_users(),
+        )
+        .kind("project", KindSpec::child().leaf())
+        .kind("server", KindSpec::root().app_created().leaf())
+        .reserved(RESERVED)
+        .build()
+        .unwrap()
+}
+
+struct TeamFixture {
+    s: Store,
+    alice: UserId,
+    bob: UserId,
+    org: NsNodeId,
+    project: NsNodeId,
+    other_org: NsNodeId,
+    server: NsNodeId,
+    team: forgs::TeamId,
+}
+
+async fn team_fixture() -> TeamFixture {
+    let s = store(tau()).await;
+    let (alice, _) = s.create_local_user("alice", None, NOW).await.unwrap();
+    let (bob, _) = s.create_local_user("bob", None, NOW).await.unwrap();
+    let org = s
+        .create_node_with_admin(None, "org", "acme", NameOrigin::User, alice, None, NOW)
+        .await
+        .unwrap();
+    let project = s
+        .create_node(Some(org), "project", "p", NameOrigin::User, None, NOW)
+        .await
+        .unwrap();
+    let other_org = s
+        .create_node_with_admin(None, "org", "other", NameOrigin::User, alice, None, NOW)
+        .await
+        .unwrap();
+    let server = s
+        .create_node(None, "server", "server", NameOrigin::App, None, NOW)
+        .await
+        .unwrap();
+    let team = s.create_team(org, "Core", NOW).await.unwrap();
+    TeamFixture {
+        s,
+        alice,
+        bob,
+        org,
+        project,
+        other_org,
+        server,
+        team,
+    }
+}
+
+#[tokio::test]
+async fn team_roles_are_inherited_by_members_and_revoked_on_removal() {
+    let f = team_fixture().await;
+    let s = &f.s;
+    let kb = SubjectKey::user(f.bob);
+    let tk = SubjectKey::team(f.org, f.team);
+    let write = s.roles().parse("write").unwrap();
+    s.scoped(f.org).set_member(&tk, write, NOW).await.unwrap();
+    assert_eq!(s.effective_role(f.project, &kb).await.unwrap(), None);
+    assert!(s.add_team_member(f.team, f.bob, NOW).await.unwrap());
+    assert!(!s.add_team_member(f.team, f.bob, NOW).await.unwrap());
+    assert_eq!(s.effective_role(f.project, &kb).await.unwrap(), Some(write));
+    // One entry per chain node.
+    assert_eq!(s.role_chain(f.project, &kb).await.unwrap().len(), 2);
+    let sources = s.role_sources(f.project, f.bob).await.unwrap();
+    assert_eq!(
+        sources,
+        vec![forgs_store::RoleSource {
+            ns: f.org,
+            via: forgs_store::RoleVia::Team {
+                id: f.team,
+                name: "Core".into()
+            },
+            role: write,
+        }]
+    );
+    // Effective memberships: the personal node (direct) and the team's row.
+    let eff = s.memberships_of_user_effective(f.bob).await.unwrap();
+    assert_eq!(eff.len(), 2);
+    assert!(eff.contains(&sources[0]));
+    assert_eq!(s.memberships_of_user(f.bob).await.unwrap().len(), 1);
+    // Max per node: a direct read plus the team's write on the org.
+    let read = s.roles().lowest();
+    s.scoped(f.org).set_member(&kb, read, NOW).await.unwrap();
+    let chain = s.role_chain(f.project, &kb).await.unwrap();
+    assert_eq!(chain, vec![(f.org, Some(write)), (f.project, None)]);
+    let sources = s.role_sources(f.project, f.bob).await.unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].via, forgs_store::RoleVia::Direct);
+    s.scoped(f.org).remove_member(&kb).await.unwrap();
+    // Listing shows the team row with its name.
+    let members = s.scoped(f.org).list_members().await.unwrap();
+    let row = members.iter().find(|m| m.subject == tk).unwrap();
+    assert_eq!(row.team_id, Some(f.team));
+    assert_eq!(row.team_name.as_deref(), Some("Core"));
+    assert_eq!(row.user_id, None);
+    // Lists.
+    let teams = s.teams_of_org(f.org).await.unwrap();
+    assert_eq!(teams.len(), 1);
+    assert_eq!(teams[0].1, 1);
+    assert_eq!(s.teams_of_user(f.bob).await.unwrap()[0].id, f.team);
+    assert_eq!(s.team_members(f.team).await.unwrap()[0].id, f.bob);
+    // Removal revokes.
+    assert!(s.remove_team_member(f.team, f.bob).await.unwrap());
+    assert!(!s.remove_team_member(f.team, f.bob).await.unwrap());
+    assert_eq!(s.effective_role(f.project, &kb).await.unwrap(), None);
+    // Deleting the team revokes too, and drops its membership rows.
+    s.add_team_member(f.team, f.bob, NOW).await.unwrap();
+    assert!(s.delete_team(f.team).await.unwrap());
+    assert!(!s.delete_team(f.team).await.unwrap());
+    assert_eq!(s.effective_role(f.project, &kb).await.unwrap(), None);
+    assert_eq!(s.scoped(f.org).member_role(&tk).await.unwrap(), None);
+    assert_eq!(count(s, "forgs_team_member").await, 0);
+}
+
+#[tokio::test]
+async fn team_names_rename_and_lookup() {
+    let f = team_fixture().await;
+    let s = &f.s;
+    assert!(matches!(
+        s.create_team(f.org, "core", NOW).await,
+        Err(StoreError::NameTaken)
+    ));
+    assert!(matches!(
+        s.create_team(f.org, "bad name", NOW).await,
+        Err(StoreError::Name(_))
+    ));
+    // Another org may reuse the name.
+    let t2 = s.create_team(f.other_org, "core", NOW).await.unwrap();
+    assert_eq!(
+        s.team_by_name(f.org, "CORE").await.unwrap().unwrap().id,
+        f.team
+    );
+    assert_eq!(
+        s.team_by_name(f.other_org, "core")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        t2
+    );
+    assert!(s.team_by_name(f.org, "bad name").await.unwrap().is_none());
+    s.rename_team(f.team, "devs").await.unwrap();
+    assert_eq!(s.team(f.team).await.unwrap().unwrap().name, "devs");
+    assert!(s.team_by_name(f.org, "core").await.unwrap().is_none());
+    s.create_team(f.org, "ops", NOW).await.unwrap();
+    assert!(matches!(
+        s.rename_team(f.team, "ops").await,
+        Err(StoreError::NameTaken)
+    ));
+    assert!(matches!(
+        s.rename_team(forgs::TeamId::from_parts(1, 1), "x").await,
+        Err(StoreError::NotFound)
+    ));
+    // Teams live on orgs only.
+    for n in [f.project, f.server] {
+        assert!(matches!(
+            s.create_team(n, "x", NOW).await,
+            Err(StoreError::NotAnOrg)
+        ));
+    }
+    let personal = s
+        .user_by_id(f.alice)
+        .await
+        .unwrap()
+        .unwrap()
+        .personal_ns
+        .unwrap();
+    assert!(matches!(
+        s.create_team(personal, "x", NOW).await,
+        Err(StoreError::NotAnOrg)
+    ));
+    // Deleting the org deletes its teams.
+    s.delete_node(t2_org(&f), None, NOW).await.unwrap();
+    assert!(s.team(t2).await.unwrap().is_none());
+}
+
+fn t2_org(f: &TeamFixture) -> NsNodeId {
+    f.other_org
+}
+
+#[tokio::test]
+async fn a_team_cannot_reach_outside_its_org() {
+    let f = team_fixture().await;
+    let s = &f.s;
+    let tk = SubjectKey::team(f.org, f.team);
+    let admin = s.roles().highest();
+    s.scoped(f.project)
+        .set_member(&tk, admin, NOW)
+        .await
+        .unwrap();
+    for n in [f.other_org, f.server] {
+        assert!(matches!(
+            s.scoped(n).set_member(&tk, admin, NOW).await,
+            Err(StoreError::OutsideTeamOrg)
+        ));
+        assert!(matches!(
+            s.scoped(n)
+                .set_member_guarded(&SubjectKey::user(f.alice), &tk, admin, admin, NOW)
+                .await,
+            Err(StoreError::OutsideTeamOrg | StoreError::NotAdmin)
+        ));
+    }
+    // A key naming the wrong org for the team, or an unknown team.
+    let wrong = SubjectKey::team(f.other_org, f.team);
+    assert!(matches!(
+        s.scoped(f.other_org).set_member(&wrong, admin, NOW).await,
+        Err(StoreError::Dangling)
+    ));
+    let unknown = SubjectKey::team(f.org, forgs::TeamId::from_parts(1, 1));
+    assert!(matches!(
+        s.scoped(f.org).set_member(&unknown, admin, NOW).await,
+        Err(StoreError::Dangling)
+    ));
+}
+
+#[tokio::test]
+async fn a_maintainer_cannot_escalate() {
+    let f = team_fixture().await;
+    let s = &f.s;
+    let r = |l: &str| s.roles().parse(l).unwrap();
+    let (ka, kb) = (SubjectKey::user(f.alice), SubjectKey::user(f.bob));
+    let (carol, _) = s.create_local_user("carol", None, NOW).await.unwrap();
+    let kc = SubjectKey::user(carol);
+    let sc = s.scoped(f.org);
+    sc.set_member(&kb, r("maintain"), NOW).await.unwrap();
+    let min = r("maintain");
+    assert!(matches!(
+        sc.set_member_guarded(&kb, &kc, r("admin"), min, NOW).await,
+        Err(StoreError::Escalation)
+    ));
+    sc.set_member_guarded(&kb, &kc, r("write"), min, NOW)
+        .await
+        .unwrap();
+    sc.set_member_guarded(&kb, &kc, r("maintain"), min, NOW)
+        .await
+        .unwrap();
+    assert!(sc.remove_member_guarded(&kb, &kc, min).await.unwrap());
+    // Alice is admin: neither demoted nor removed by bob.
+    assert!(matches!(
+        sc.set_member_guarded(&kb, &ka, r("read"), min, NOW).await,
+        Err(StoreError::Escalation)
+    ));
+    assert!(matches!(
+        sc.remove_member_guarded(&kb, &ka, min).await,
+        Err(StoreError::Escalation)
+    ));
+    // Default min (admins only) still refuses bob.
+    assert!(matches!(
+        sc.set_member_guarded(&kb, &kc, r("read"), s.roles().highest(), NOW)
+            .await,
+        Err(StoreError::NotAdmin)
+    ));
+    // A writer is below min.
+    sc.set_member(&kc, r("write"), NOW).await.unwrap();
+    assert!(matches!(
+        sc.set_member_guarded(&kc, &kc, r("read"), min, NOW).await,
+        Err(StoreError::NotAdmin)
+    ));
+    // A maintainer through a team counts as an actor.
+    let tk = SubjectKey::team(f.org, f.team);
+    sc.set_member(&tk, r("maintain"), NOW).await.unwrap();
+    s.add_team_member(f.team, carol, NOW).await.unwrap();
+    sc.set_member_guarded(&kc, &kc, r("read"), min, NOW)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_team_admin_does_not_satisfy_the_last_admin_guard() {
+    let f = team_fixture().await;
+    let s = &f.s;
+    let high = s.roles().highest();
+    let ka = SubjectKey::user(f.alice);
+    let tk = SubjectKey::team(f.org, f.team);
+    s.scoped(f.org).set_member(&tk, high, NOW).await.unwrap();
+    s.add_team_member(f.team, f.bob, NOW).await.unwrap();
+    let kb = SubjectKey::user(f.bob);
+    assert_eq!(s.effective_role(f.org, &kb).await.unwrap(), Some(high));
+    // Bob (admin via team) cannot demote alice, the only direct admin.
+    assert!(matches!(
+        s.scoped(f.org)
+            .set_member_guarded(&kb, &ka, s.roles().lowest(), high, NOW)
+            .await,
+        Err(StoreError::LastAdmin)
+    ));
+    assert!(matches!(
+        s.scoped(f.org).remove_member_guarded(&kb, &ka, high).await,
+        Err(StoreError::LastAdmin)
+    ));
+    // The team row itself is not guarded.
+    assert!(s
+        .scoped(f.org)
+        .remove_member_guarded(&ka, &tk, high)
+        .await
+        .unwrap());
+}
+
+async fn local(s: &Store, name: &str, display: Option<&str>) -> UserId {
+    s.create_local_user(name, display, NOW).await.unwrap().0
+}
+
+#[tokio::test]
+async fn search_users_is_limited_to_within() {
+    let f = team_fixture().await;
+    let s = &f.s;
+    let low = s.roles().lowest();
+    let bobby = local(s, "bobby", Some("Robert X")).await;
+    let carol = local(s, "carol", Some("Bob's friend")).await;
+    let dave = local(s, "dave", None).await;
+    let under = local(s, "ab", Some("a_b")).await;
+    let pend = local(s, "bobpending", None).await;
+    // bob direct on project; bobby via team; carol on other org; dave nowhere.
+    s.scoped(f.project)
+        .set_member(&SubjectKey::user(f.bob), low, NOW)
+        .await
+        .unwrap();
+    s.scoped(f.org)
+        .set_member(&SubjectKey::team(f.org, f.team), low, NOW)
+        .await
+        .unwrap();
+    s.add_team_member(f.team, bobby, NOW).await.unwrap();
+    s.add_team_member(f.team, under, NOW).await.unwrap();
+    s.scoped(f.other_org)
+        .set_member(&SubjectKey::user(carol), low, NOW)
+        .await
+        .unwrap();
+    s.scoped(f.org)
+        .set_member(&SubjectKey::user(pend), low, NOW)
+        .await
+        .unwrap();
+    s.set_user_state(pend, UserState::Disabled).await.unwrap();
+    let names = |v: Vec<forgs_store::User>| v.into_iter().map(|u| u.username).collect::<Vec<_>>();
+    assert_eq!(
+        names(s.search_users("BO", &[f.org], 10).await.unwrap()),
+        vec!["bob", "bobby"]
+    );
+    assert_eq!(
+        names(s.search_users("bo", &[f.project], 10).await.unwrap()),
+        vec!["bob"]
+    );
+    assert_eq!(
+        names(s.search_users("bob", &[f.other_org], 10).await.unwrap()),
+        vec!["carol"]
+    );
+    assert_eq!(
+        names(s.search_users("rob", &[f.org], 10).await.unwrap()),
+        vec!["bobby"]
+    );
+    assert_eq!(
+        names(s.search_users("b", &[f.org, f.other_org], 1).await.unwrap()),
+        vec!["bob"]
+    );
+    // Wildcards are literal.
+    assert!(s.search_users("%", &[f.org], 10).await.unwrap().is_empty());
+    assert_eq!(
+        names(s.search_users("a_", &[f.org], 10).await.unwrap()),
+        vec!["ab"]
+    );
+    assert!(s
+        .search_users("a_", &[f.other_org], 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(s.search_users("d", &[f.org], 10).await.unwrap().is_empty());
+    assert!(s.search_users("bob", &[], 10).await.unwrap().is_empty());
+    assert!(s.search_users("  ", &[f.org], 10).await.unwrap().is_empty());
+    assert_eq!(
+        names(s.search_users_all("da", 10).await.unwrap()),
+        vec!["dave"]
+    );
+    let _ = dave;
+}
+
+#[tokio::test]
+async fn team_member_keys_live_and_die_with_the_team() {
+    let f = team_fixture().await;
+    let s = &f.s;
+    let tk = SubjectKey::team(f.org, f.team);
+    s.scoped(f.org)
+        .set_member(&tk, s.roles().lowest(), NOW)
+        .await
+        .unwrap();
+    s.add_team_member(f.team, f.bob, NOW).await.unwrap();
+    s.scoped(f.project)
+        .insert_api_key(&bobs_key(hash(1), f.bob, false), NOW)
+        .await
+        .unwrap();
+    // A team-only member's key is live.
+    let k = mint_from(s, &hash(1), &hash(0x51)).await;
+    assert!(s.api_key_creator_live(&k).await.unwrap());
+    // Removing bob from the team purges the token.
+    s.remove_team_member(f.team, f.bob).await.unwrap();
+    assert!(s.lookup_workload(&hash(0x51)).await.unwrap().is_none());
+    assert!(!s.api_key_creator_live(&k).await.unwrap());
+    // Back in: live; removing the team's membership purges too.
+    s.add_team_member(f.team, f.bob, NOW).await.unwrap();
+    mint_from(s, &hash(1), &hash(0x52)).await;
+    assert!(s.scoped(f.org).remove_member(&tk).await.unwrap());
+    assert!(s.lookup_workload(&hash(0x52)).await.unwrap().is_none());
+    // And deleting the team purges.
+    s.scoped(f.org)
+        .set_member(&tk, s.roles().lowest(), NOW)
+        .await
+        .unwrap();
+    mint_from(s, &hash(1), &hash(0x53)).await;
+    s.delete_team(f.team).await.unwrap();
+    assert!(s.lookup_workload(&hash(0x53)).await.unwrap().is_none());
+    assert!(s.consume_api_key(&hash(1), NOW).await.unwrap().is_none());
 }

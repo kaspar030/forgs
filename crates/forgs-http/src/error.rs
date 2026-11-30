@@ -165,7 +165,10 @@ impl From<StoreError> for ApiError {
             StoreError::EmailTaken => ApiError::EMAIL_IN_USE,
             StoreError::IdentityTaken => ApiError::IDENTITY_TAKEN,
             StoreError::SshKeyTaken => ApiError::SSH_KEY_TAKEN,
-            StoreError::BadRole | StoreError::BadPrefix => ApiError::BadRequest,
+            StoreError::BadRole
+            | StoreError::BadPrefix
+            | StoreError::OutsideTeamOrg
+            | StoreError::NotAnOrg => ApiError::BadRequest,
             StoreError::PersonalNode | StoreError::HasChildren | StoreError::PersonalOwner => {
                 ApiError::CONFLICT
             }
@@ -174,7 +177,7 @@ impl From<StoreError> for ApiError {
             StoreError::LastIdentity => ApiError::LAST_IDENTITY,
             StoreError::ReleaseLimited => ApiError::RATE_LIMITED,
             StoreError::LastAdmin | StoreError::SoleAdmin(_) => ApiError::LAST_ADMIN,
-            StoreError::NotAdmin => ApiError::Forbidden,
+            StoreError::NotAdmin | StoreError::Escalation => ApiError::Forbidden,
             other => {
                 tracing::warn!(error = %other, "store operation failed");
                 ApiError::Internal
@@ -225,6 +228,12 @@ mod tests {
             ApiError::LAST_ADMIN
         );
         assert_eq!(ApiError::from(StoreError::NotAdmin), ApiError::Forbidden);
+        assert_eq!(ApiError::from(StoreError::Escalation), ApiError::Forbidden);
+        assert_eq!(
+            ApiError::from(StoreError::OutsideTeamOrg),
+            ApiError::BadRequest
+        );
+        assert_eq!(ApiError::from(StoreError::NotAnOrg), ApiError::BadRequest);
         assert_eq!(
             ApiError::from(StoreError::PersonalOwner),
             ApiError::CONFLICT

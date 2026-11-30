@@ -2,7 +2,7 @@
 //! chains authz evaluates over.
 
 use forgs::schema::NameOrigin;
-use forgs::{NsNodeId, Role, SubjectKey, UserId, Visibility};
+use forgs::{NsNodeId, Role, SubjectKey, SubjectKind, TeamId, UserId, Visibility};
 use sqlx::SqliteConnection;
 
 use crate::error::{from_ts, parse_id, ts, Result, StoreError};
@@ -43,6 +43,46 @@ pub struct Membership {
     /// The direct role there.
     pub role: Role,
 }
+
+/// How a user holds a role: directly, or through a team.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoleVia {
+    /// A direct membership of the user.
+    Direct,
+    /// A membership of a team the user is in.
+    Team {
+        /// The team.
+        id: TeamId,
+        /// Its name (display only).
+        name: String,
+    },
+}
+
+/// One membership row contributing to a user's role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleSource {
+    /// The node holding the membership.
+    pub ns: NsNodeId,
+    /// Direct or through a team.
+    pub via: RoleVia,
+    /// The role held there.
+    pub role: Role,
+}
+
+/// Membership rows of a user, direct and through teams: `(ns, role,
+/// team id, team name)`, the team columns NULL for a direct row. `?1` is the
+/// user id; the caller adds a `WHERE` on `m.ns_node_id`.
+const USER_SOURCES: &str = concat!(
+    "SELECT m.ns_node_id AS ns_node_id, m.role AS role, NULL AS team_id, NULL AS team_name
+       FROM forgs_membership m WHERE m.user_id = ?1
+     UNION ALL
+     SELECT m.ns_node_id, m.role, t.id, t.name FROM forgs_membership m
+       JOIN forgs_team t ON m.subject = t.org_ns_node_id || '/team:' || t.id
+      WHERE m.subject IN ",
+    crate::teams::team_keys_of!("?1")
+);
+
+type SourceRow = (String, String, Option<String>, Option<String>);
 
 type NodeRow = (
     String,
@@ -551,6 +591,10 @@ impl Store {
     /// `subject`'s direct role at each node of `node`'s ancestor chain, root
     /// first — the input of [`forgs::authz::effective_role`].
     ///
+    /// For a user subject, a node's role is the max of the user's own row
+    /// and the rows of every team the user is in. Every chain node appears
+    /// exactly once (`None` where nothing is held).
+    ///
     /// # Errors
     ///
     /// [`StoreError::CorruptRow`] if a stored role label is not on this
@@ -575,37 +619,50 @@ impl Store {
     where
         E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
     {
-        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-            "WITH RECURSIVE chain(depth, id) AS (
+        // A user also holds the roles of every team they are in: those rows
+        // join too, so a node can have several, folded to the max below.
+        let user = match subject.kind() {
+            SubjectKind::User => subject.user_id().map(|u| u.to_string()),
+            _ => None,
+        };
+        let rows: Vec<(i64, String, Option<String>)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(concat!(
+                "WITH RECURSIVE chain(depth, id) AS (
                  SELECT 0, ?1
                  UNION ALL
                  SELECT chain.depth + 1, n.parent_id FROM forgs_ns_node n
                    JOIN chain ON n.id = chain.id
                   WHERE n.parent_id IS NOT NULL AND chain.depth < 1000
              )
-             SELECT chain.id, m.role
+             SELECT chain.depth, chain.id, m.role
                FROM chain
                JOIN forgs_ns_node n ON n.id = chain.id
-               LEFT JOIN forgs_membership m ON m.ns_node_id = chain.id AND m.subject = ?2
-              ORDER BY chain.depth DESC",
-        )
-        .bind(node.to_string())
-        .bind(subject.to_string())
-        .fetch_all(ex)
-        .await?;
-        rows.into_iter()
-            .map(|(id, role)| {
-                let id = parse_id!(NsNodeId, id)?;
-                let role = role
-                    .map(|r| {
-                        self.roles
-                            .parse(&r)
-                            .ok_or_else(|| crate::error::corrupt("role", &r))
-                    })
-                    .transpose()?;
-                Ok((id, role))
-            })
-            .collect()
+               LEFT JOIN forgs_membership m ON m.ns_node_id = chain.id
+                AND (m.subject = ?2 OR (?3 IS NOT NULL AND m.subject IN ",
+                crate::teams::team_keys_of!("?3"),
+                "))
+              ORDER BY chain.depth DESC"
+            )))
+            .bind(node.to_string())
+            .bind(subject.to_string())
+            .bind(user)
+            .fetch_all(ex)
+            .await?;
+        let mut out: Vec<(i64, NsNodeId, Option<Role>)> = Vec::new();
+        for (depth, id, role) in rows {
+            let role = role
+                .map(|r| {
+                    self.roles
+                        .parse(&r)
+                        .ok_or_else(|| crate::error::corrupt("role", &r))
+                })
+                .transpose()?;
+            match out.last_mut() {
+                Some((d, _, best)) if *d == depth => *best = (*best).max(role),
+                _ => out.push((depth, parse_id!(NsNodeId, id)?, role)),
+            }
+        }
+        Ok(out.into_iter().map(|(_, id, role)| (id, role)).collect())
     }
 
     /// `subject`'s effective role on `node`: the max over its ancestor chain.
@@ -665,5 +722,75 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    fn sources_from_rows(&self, rows: Vec<SourceRow>) -> Result<Vec<RoleSource>> {
+        rows.into_iter()
+            .map(|(ns, role, team, name)| {
+                let via = match team {
+                    Some(t) => RoleVia::Team {
+                        id: parse_id!(TeamId, t)?,
+                        name: name.unwrap_or_default(),
+                    },
+                    None => RoleVia::Direct,
+                };
+                Ok(RoleSource {
+                    ns: parse_id!(NsNodeId, ns)?,
+                    via,
+                    role: self
+                        .roles
+                        .parse(&role)
+                        .ok_or_else(|| crate::error::corrupt("role", &role))?,
+                })
+            })
+            .collect()
+    }
+
+    /// Every membership row giving `user` a role on `node`: direct rows and
+    /// rows of the user's teams, on `node` and its ancestors, root first
+    /// (direct before team rows on one node). The max of their roles is
+    /// [`Store::effective_role`].
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::CorruptRow`] for an unknown role label, or a database
+    /// error.
+    pub async fn role_sources(&self, node: NsNodeId, user: UserId) -> Result<Vec<RoleSource>> {
+        let rows: Vec<SourceRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "WITH RECURSIVE chain(depth, id) AS (
+                 SELECT 0, ?2
+                 UNION ALL
+                 SELECT chain.depth + 1, n.parent_id FROM forgs_ns_node n
+                   JOIN chain ON n.id = chain.id
+                  WHERE n.parent_id IS NOT NULL AND chain.depth < 1000
+             )
+             SELECT s.* FROM ({USER_SOURCES}) s
+               JOIN chain ON chain.id = s.ns_node_id
+              ORDER BY chain.depth DESC, s.team_id IS NOT NULL, s.team_name"
+        )))
+        .bind(user.to_string())
+        .bind(node.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        self.sources_from_rows(rows)
+    }
+
+    /// Every membership of `user`, direct and through teams, by namespace:
+    /// "my namespaces" including what teams give.
+    ///
+    /// **Deliberately unscoped**, like [`Store::memberships_of_user`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::role_sources`].
+    pub async fn memberships_of_user_effective(&self, user: UserId) -> Result<Vec<RoleSource>> {
+        let rows: Vec<SourceRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT s.* FROM ({USER_SOURCES}) s
+              ORDER BY s.ns_node_id, s.team_id IS NOT NULL, s.team_name"
+        )))
+        .bind(user.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        self.sources_from_rows(rows)
     }
 }

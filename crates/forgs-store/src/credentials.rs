@@ -132,7 +132,11 @@ const API_KEY_COLS: &str =
 /// chain of the key's namespace — the same "effective role is `Some`" rule
 /// as [`Store::effective_role`]. A disabled or removed creator's keys are
 /// inert, and live again on re-enable or re-add.
-pub(crate) const KEY_CREATOR_LIVE: &str = "(k.created_by IS NULL OR (
+///
+/// A membership held through one of the creator's teams counts too, so
+/// removing the creator from that team (or deleting it) kills the key.
+pub(crate) const KEY_CREATOR_LIVE: &str = concat!(
+    "(k.created_by IS NULL OR (
     EXISTS (SELECT 1 FROM forgs_user u WHERE u.id = k.created_by AND u.state = 'active')
     AND EXISTS (
         WITH RECURSIVE chain(id, depth) AS (
@@ -143,7 +147,11 @@ pub(crate) const KEY_CREATOR_LIVE: &str = "(k.created_by IS NULL OR (
              WHERE n.parent_id IS NOT NULL AND chain.depth < 1000
         )
         SELECT 1 FROM chain
-          JOIN forgs_membership m ON m.ns_node_id = chain.id AND m.user_id = k.created_by)))";
+          JOIN forgs_membership m ON m.ns_node_id = chain.id
+           AND (m.user_id = k.created_by OR m.subject IN ",
+    crate::teams::team_keys_of!("k.created_by"),
+    "))))"
+);
 
 /// Delete the workload tokens minted from `user`'s keys that are no longer
 /// live (see [`KEY_CREATOR_LIVE`]), inside `conn`'s transaction.

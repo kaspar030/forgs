@@ -1,7 +1,11 @@
 //! Membership management and renames (framework-agnostic).
 //!
 //! Listing a namespace's members needs membership there; changing them needs
-//! the ladder's highest role (inherited roles count). A change that would
+//! the member-manager role ([`AuthContext::member_manager_role`], default the
+//! ladder's highest; inherited and team roles count). A manager below the
+//! highest role cannot escalate: they grant at most their own role and leave
+//! members ranked above them alone (`403`). Members are users or teams of
+//! the namespace's org ([`MemberTarget`]). A change that would
 //! leave a namespace with no direct admin who is an active user is refused
 //! (`409 last_admin`) — otherwise one click orphans a tenant — and a personal
 //! namespace's own user cannot be removed or demoted there (`409 conflict`).
@@ -16,7 +20,7 @@
 
 use forgs::api::{MemberInfo, MemberList, SessionInfo, SessionMembership};
 use forgs::schema::NameOrigin;
-use forgs::{NsNodeId, SubjectKey, UserId};
+use forgs::{NsNodeId, Role, SubjectKey, SubjectKind, TeamId, UserId};
 use forgs_store::StoreError;
 
 use crate::audit::AuditEvent;
@@ -47,15 +51,31 @@ async fn require_admin(
     action: &str,
 ) -> Result<NsNodeId, ApiError> {
     let highest = ctx.store().roles().highest();
+    require_role(ctx, user, namespace, highest, action).await
+}
+
+/// The caller holds at least `min` in `namespace`, or `403`, audited as
+/// `<action>.denied`.
+pub(crate) async fn require_role(
+    ctx: &AuthContext,
+    user: UserId,
+    namespace: &str,
+    min: Role,
+    action: &str,
+) -> Result<NsNodeId, ApiError> {
     match role_in(ctx, user, namespace).await {
-        Ok((ns, role)) if role.satisfies(highest) => Ok(ns),
+        Ok((ns, role)) if role.satisfies(min) => Ok(ns),
         Ok((ns, _)) => {
             ctx.audit()
                 .record(
                     AuditEvent::new(ctx.now(), &format!("{action}.denied"))
                         .ns(ns)
                         .subject(&SubjectKey::user(user))
-                        .detail("not an admin"),
+                        .detail(if min == ctx.store().roles().highest() {
+                            "not an admin"
+                        } else {
+                            "role too low"
+                        }),
                 )
                 .await;
             Err(ApiError::Forbidden)
@@ -117,6 +137,8 @@ pub async fn list(
                 subject: m.subject.to_string(),
                 user_id: m.user_id.map(|u| u.to_string()),
                 username: m.username,
+                team_id: m.team_id.map(|t| t.to_string()),
+                team_name: m.team_name,
                 role: roles.label(m.role).unwrap_or_default().to_owned(),
             })
             .collect(),
@@ -128,14 +150,16 @@ pub async fn list(
 /// caller lost the admin role between the pre-check and the write.
 fn member_err(what: &'static str) -> impl Fn(StoreError) -> ApiError {
     move |e| match e {
-        StoreError::NotAdmin => ApiError::Forbidden,
+        StoreError::NotAdmin | StoreError::Escalation => ApiError::Forbidden,
+        StoreError::OutsideTeamOrg => ApiError::BadRequest,
+        StoreError::Dangling => ApiError::NotFound,
         StoreError::LastAdmin => ApiError::LAST_ADMIN,
         StoreError::PersonalOwner => ApiError::CONFLICT,
         other => store_err(what)(other),
     }
 }
 
-async fn target_user(ctx: &AuthContext, username: &str) -> Result<UserId, ApiError> {
+pub(crate) async fn target_user(ctx: &AuthContext, username: &str) -> Result<UserId, ApiError> {
     // An unknown username is a 404: usernames are public handles.
     Ok(ctx
         .store()
@@ -149,7 +173,7 @@ async fn target_user(ctx: &AuthContext, username: &str) -> Result<UserId, ApiErr
 /// As [`target_user`], but a user still waiting for signup approval is
 /// reported exactly like an unknown one: they cannot be added anywhere
 /// before approval.
-async fn addable_user(ctx: &AuthContext, username: &str) -> Result<UserId, ApiError> {
+pub(crate) async fn addable_user(ctx: &AuthContext, username: &str) -> Result<UserId, ApiError> {
     let u = ctx
         .store()
         .user_by_username(username)
@@ -162,36 +186,146 @@ async fn addable_user(ctx: &AuthContext, username: &str) -> Result<UserId, ApiEr
     Ok(u.id)
 }
 
-/// Add `username` to `namespace` with `role`, or change their role.
+/// Who a membership change is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberTarget<'a> {
+    /// A user, by current username.
+    Username(&'a str),
+    /// `team:<name>` (a team of the namespace's org), or a rendered subject
+    /// key of a user (`user:<id>`) or team (`<org>/team:<id>`).
+    Subject(&'a str),
+}
+
+impl<'a> MemberTarget<'a> {
+    /// From a request's `username` / `subject` pair: exactly one must be
+    /// given.
+    ///
+    /// # Errors
+    ///
+    /// `400` for both or neither.
+    pub fn from_request(
+        username: Option<&'a str>,
+        subject: Option<&'a str>,
+    ) -> Result<Self, ApiError> {
+        match (username, subject) {
+            (Some(u), None) => Ok(MemberTarget::Username(u)),
+            (None, Some(s)) => Ok(MemberTarget::Subject(s)),
+            _ => Err(ApiError::BadRequest),
+        }
+    }
+}
+
+/// The org (root node) `ns` belongs to.
+pub(crate) async fn org_of(ctx: &AuthContext, ns: NsNodeId) -> Result<NsNodeId, ApiError> {
+    ctx.store()
+        .ancestors(ns)
+        .await
+        .map_err(store_err("ancestors"))?
+        .first()
+        .map(|n| n.id)
+        .ok_or(ApiError::Forbidden)
+}
+
+/// Resolve `target` in `ns` to a subject key. `set` asks for an addable
+/// user (not pending); a team must exist and belong to the key's org.
+async fn resolve_target(
+    ctx: &AuthContext,
+    ns: NsNodeId,
+    target: MemberTarget<'_>,
+    adding: bool,
+) -> Result<SubjectKey, ApiError> {
+    let raw = match target {
+        MemberTarget::Username(u) => {
+            let id = if adding {
+                addable_user(ctx, u).await?
+            } else {
+                target_user(ctx, u).await?
+            };
+            return Ok(SubjectKey::user(id));
+        }
+        MemberTarget::Subject(s) => s.trim(),
+    };
+    if let Some(name) = raw.strip_prefix("team:") {
+        let org = org_of(ctx, ns).await?;
+        let team = ctx
+            .store()
+            .team_by_name(org, name)
+            .await
+            .map_err(store_err("team_by_name"))?
+            .ok_or(ApiError::NotFound)?;
+        return Ok(team.subject());
+    }
+    let key = SubjectKey::parse(raw).ok_or(ApiError::BadRequest)?;
+    match key.kind() {
+        SubjectKind::User => {
+            let id = key.user_id().ok_or(ApiError::BadRequest)?;
+            let u = ctx
+                .store()
+                .user_by_id(id)
+                .await
+                .map_err(store_err("user_by_id"))?
+                .ok_or(ApiError::NotFound)?;
+            if adding && u.state == forgs_store::UserState::Pending {
+                return Err(ApiError::NotFound);
+            }
+            Ok(key)
+        }
+        SubjectKind::Team => {
+            let (org, team) = key.team_ids().ok_or(ApiError::BadRequest)?;
+            team_in_org(ctx, org, team).await?;
+            Ok(key)
+        }
+        _ => Err(ApiError::BadRequest),
+    }
+}
+
+/// `team` exists and belongs to `org`, or `404`.
+async fn team_in_org(ctx: &AuthContext, org: NsNodeId, team: TeamId) -> Result<(), ApiError> {
+    match ctx.store().team(team).await.map_err(store_err("team"))? {
+        Some(t) if t.org == org => Ok(()),
+        _ => Err(ApiError::NotFound),
+    }
+}
+
+/// Add `target` (a user or a team) to `namespace` with `role`, or change
+/// its role.
 ///
 /// # Errors
 ///
-/// `403` for a non-admin, `400` for an unknown role, `404` for an unknown
-/// user, `409 last_admin` when no other active user would remain a direct
-/// admin, `409 conflict` for demoting a personal namespace's own user,
-/// `500` on storage failure.
+/// `403` for a caller below the member-manager role, or one granting a role
+/// above their own or changing a member ranked above them; `400` for an
+/// unknown role, a malformed subject, or a team outside the namespace's
+/// org; `404` for an unknown user or team; `409 last_admin` when no other
+/// active user would remain a direct admin; `409 conflict` for demoting a
+/// personal namespace's own user; `500` on storage failure.
 pub async fn set(
     ctx: &AuthContext,
     user: UserId,
     namespace: &str,
-    username: &str,
+    target: MemberTarget<'_>,
     role: &str,
 ) -> Result<(), ApiError> {
-    let ns = require_admin(ctx, user, namespace, "member.set").await?;
+    let min = ctx.member_manager_role();
+    let ns = require_role(ctx, user, namespace, min, "member.set").await?;
     let role = ctx
         .store()
         .roles()
         .parse(role)
         .ok_or(ApiError::BadRequest)?;
-    let target = SubjectKey::user(addable_user(ctx, username).await?);
+    let target = resolve_target(ctx, ns, target, true).await?;
     let now = ctx.now();
-    // The store re-checks the caller's role and the last-admin guard inside
-    // the write's transaction: the pre-check above only orders the errors.
-    ctx.store()
+    // The store re-checks the caller's role, escalation and the last-admin
+    // guard inside the write's transaction: the pre-check above only orders
+    // the errors.
+    let r = ctx
+        .store()
         .scoped(ns)
-        .set_member_guarded(&SubjectKey::user(user), &target, role, now)
-        .await
-        .map_err(member_err("set_member_guarded"))?;
+        .set_member_guarded(&SubjectKey::user(user), &target, role, min, now)
+        .await;
+    if matches!(r, Err(StoreError::Escalation)) {
+        audit_escalation(ctx, ns, user, "member.set", &target).await;
+    }
+    r.map_err(member_err("set_member_guarded"))?;
     ctx.audit()
         .record(
             AuditEvent::new(now, "member.set")
@@ -204,7 +338,25 @@ pub async fn set(
     Ok(())
 }
 
-/// Remove `username`'s direct membership in `namespace`.
+async fn audit_escalation(
+    ctx: &AuthContext,
+    ns: NsNodeId,
+    user: UserId,
+    action: &str,
+    target: &SubjectKey,
+) {
+    ctx.audit()
+        .record(
+            AuditEvent::new(ctx.now(), &format!("{action}.denied"))
+                .ns(ns)
+                .subject(&SubjectKey::user(user))
+                .target(target.to_string())
+                .detail("escalation"),
+        )
+        .await;
+}
+
+/// Remove `target`'s (a user's or team's) direct membership in `namespace`.
 ///
 /// If that leaves them no membership on a namespace chain where they minted
 /// API keys, those keys stop redeeming and the workload tokens minted from
@@ -217,16 +369,20 @@ pub async fn remove(
     ctx: &AuthContext,
     user: UserId,
     namespace: &str,
-    username: &str,
+    target: MemberTarget<'_>,
 ) -> Result<(), ApiError> {
-    let ns = require_admin(ctx, user, namespace, "member.remove").await?;
-    let target = SubjectKey::user(target_user(ctx, username).await?);
-    let existed = ctx
+    let min = ctx.member_manager_role();
+    let ns = require_role(ctx, user, namespace, min, "member.remove").await?;
+    let target = resolve_target(ctx, ns, target, false).await?;
+    let r = ctx
         .store()
         .scoped(ns)
-        .remove_member_guarded(&SubjectKey::user(user), &target)
-        .await
-        .map_err(member_err("remove_member_guarded"))?;
+        .remove_member_guarded(&SubjectKey::user(user), &target, min)
+        .await;
+    if matches!(r, Err(StoreError::Escalation)) {
+        audit_escalation(ctx, ns, user, "member.remove", &target).await;
+    }
+    let existed = r.map_err(member_err("remove_member_guarded"))?;
     if !existed {
         return Err(ApiError::NotFound);
     }

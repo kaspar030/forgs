@@ -51,6 +51,7 @@ pub mod session;
 pub mod signup;
 pub mod signups;
 pub mod ssh_keys;
+pub mod teams;
 pub mod workload;
 
 pub use audit::{AuditEvent, AuditSink, StoreAuditSink, TracingAuditSink};
