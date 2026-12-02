@@ -90,7 +90,7 @@ jsonwebtoken = { version = "11", default-features = false, features = ["rust_cry
 # `sqlite-bundled`, not `sqlite`: in 0.9 `sqlite` also enables load-extension,
 # deserialize and unlock-notify, none of which forgs uses. Dynamic SQL (column
 # lists spliced from constants) is wrapped in `sqlx::AssertSqlSafe`.
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-bundled"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled"] }
 
 # HTTP server surface (forgs-http only; forgs-client must never see these).
 # No `tokio` / `http1`: the app owns the listener and nests forgs' router.
