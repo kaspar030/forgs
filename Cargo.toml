@@ -80,9 +80,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 webpki-roots = { version = "1", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 # `rust_crypto`, not `aws_lc_rs`: the same cross-compilation reason as rustls.
-# Note: jsonwebtoken 11 `rust_crypto` still pulls rand 0.8 / rand_core 0.6 (via
-# rsa, p256, p384); server-side only (forgs-idp `oidc`), never in `forgs`.
-jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
+# Server-side only (forgs-idp `oidc`), never in `forgs`. jsonwebtoken 12 is
+# required for ed25519-dalek 3 / curve25519-dalek >=5.1 (RUSTSEC-2026-0620).
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 
 # Storage (forgs-store). No `macros` / `migrate`: queries are runtime-checked
 # (the crate builds without a live database) and forgs runs its own migrator

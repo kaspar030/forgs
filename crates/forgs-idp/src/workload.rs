@@ -790,7 +790,7 @@ mod tests {
         let jwt = jsonwebtoken::encode(
             &header,
             &claims(),
-            &EncodingKey::from_secret(KEY_A_N.as_bytes()),
+            &EncodingKey::from_secret(KEY_A_N.as_bytes()).unwrap(),
         )
         .unwrap();
         assert!(matches!(
