@@ -19,6 +19,10 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 
+// rustls 0.23.48 deprecated `ring::default_provider` (no post-quantum key
+// exchange). `ring` is still a deliberate choice: aws-lc-rs fails to
+// cross-compile (see the workspace Cargo.toml).
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

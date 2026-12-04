@@ -38,8 +38,16 @@ pub fn install_crypto_provider() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = ring_provider().install_default();
     });
+}
+
+// rustls 0.23.48 deprecated `ring::default_provider` (no post-quantum key
+// exchange). `ring` is still a deliberate choice: aws-lc-rs fails to
+// cross-compile (see the workspace Cargo.toml).
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 /// The client TLS config: webpki roots compiled into the binary (not the
@@ -50,7 +58,7 @@ fn tls_config() -> ClientConfig {
     let roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    ClientConfig::builder_with_provider(Arc::new(ring_provider()))
         .with_safe_default_protocol_versions()
         .expect("ring supports the default protocol versions")
         .with_root_certificates(roots)
