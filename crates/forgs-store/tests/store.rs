@@ -4113,19 +4113,30 @@ async fn search_users_is_limited_to_within() {
         vec!["bob"]
     );
     // Wildcards are literal.
-    assert!(s.search_users("%", &[f.org], 10).await.unwrap().is_empty());
+    assert_eq!(
+        names(s.search_users("%", &[f.org], 10).await.unwrap()),
+        Vec::<String>::new()
+    );
     assert_eq!(
         names(s.search_users("a_", &[f.org], 10).await.unwrap()),
         vec!["ab"]
     );
-    assert!(s
-        .search_users("a_", &[f.other_org], 10)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(s.search_users("d", &[f.org], 10).await.unwrap().is_empty());
-    assert!(s.search_users("bob", &[], 10).await.unwrap().is_empty());
-    assert!(s.search_users("  ", &[f.org], 10).await.unwrap().is_empty());
+    assert_eq!(
+        names(s.search_users("a_", &[f.other_org], 10).await.unwrap()),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        names(s.search_users("d", &[f.org], 10).await.unwrap()),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        names(s.search_users("bob", &[], 10).await.unwrap()),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        names(s.search_users("  ", &[f.org], 10).await.unwrap()),
+        Vec::<String>::new()
+    );
     assert_eq!(
         names(s.search_users_all("da", 10).await.unwrap()),
         vec!["dave"]
